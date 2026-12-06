@@ -44,7 +44,9 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Create firebase key file
-        run: printf '%s' '${{ secrets.FIREBASE_ADMIN_KEY }}' > serviceAccountKey.json
+        env:
+          FIREBASE_ADMIN_KEY: ${{ secrets.FIREBASE_ADMIN_KEY }}
+        run: printf '%s' "$FIREBASE_ADMIN_KEY" > serviceAccountKey.json
 
       - name: Run script
         env:

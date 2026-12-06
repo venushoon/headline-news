@@ -198,10 +198,12 @@ _model_index = 0
 # ==========================================
 # 2. 요일별 테마 및 뉴스 검색 로직
 # ==========================================
-def get_today_theme_and_query():
-    kst = pytz.timezone('Asia/Seoul')
-    now = datetime.datetime.now(kst)
-    weekday = now.weekday() 
+def get_today_theme_and_query(date_str=None):
+    if date_str:
+        weekday = datetime.date.fromisoformat(date_str).weekday()
+    else:
+        kst = pytz.timezone('Asia/Seoul')
+        weekday = datetime.datetime.now(kst).weekday()
     
     themes = {
         0: {"name": "우리 사회 (사회/문화)", "query": "사회 OR 문화 OR 교육"},
@@ -593,7 +595,7 @@ def fetch_standards_csv():
 # ==========================================
 # 💡 성취기준 토큰 다이어트(최적화) 로직
 # ==========================================
-def filter_standards_by_theme(csv_data, theme_name):
+def filter_standards_by_theme(csv_data, theme_name, grade_value=None):
     if not csv_data:
         return ""
     
@@ -622,14 +624,30 @@ def filter_standards_by_theme(csv_data, theme_name):
         return csv_data
 
     header, body_rows = rows[0], rows[1:]
+    # 중복 헤더·빈 행 제외 (2026list.csv 끝부분 빈 행 및 중간 헤더 방어)
+    body_rows = [
+        row for row in body_rows
+        if len(row) >= 7 and row[0].strip() != "학년군" and (row[5].strip() or row[6].strip())
+    ]
+
+    # 학년군 필터: 3-4 → '3~...', 5-6 → '5~...' (5~6학년 성취기준이 3~4학년에 밀려 잘리는 현상 방지)
+    if grade_value in ("3-4", "5-6"):
+        grade_prefix = "3" if grade_value == "3-4" else "5"
+        grade_rows = [row for row in body_rows if row[0].strip().startswith(grade_prefix)]
+        if grade_rows:
+            body_rows = grade_rows
+
     filtered = [row for row in body_rows
                 if any(keyword in " ".join(row) for keyword in keywords)]
     filtered = filtered[:MAX_STANDARDS_IN_PROMPT]  # 상한은 '줄'이 아니라 '레코드(성취기준)' 개수
 
+    # 프롬프트 토큰 절감을 위해 핵심 4열(학년군, 교과, 성취기준 코드, 성취기준)만 직렬화
+    compact_cols = [0, 1, 5, 6]
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(header)
-    writer.writerows(filtered)
+    writer.writerow([header[i] for i in compact_cols if i < len(header)])
+    for row in filtered:
+        writer.writerow([row[i].strip() if i < len(row) else "" for i in compact_cols])
     return out.getvalue()
 
 # ==========================================
@@ -1077,12 +1095,13 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
                 truncated = False
             data = json.loads(response.text)
             data = normalize_article_body(data)
-            # 출처는 모델 응답을 믿지 않고 원본 데이터로 직접 주입한다 (URL 변형·JSON 깨짐 방지)
+            # 출처·학년군은 모델 응답을 믿지 않고 원본/요청 값으로 직접 주입한다 (URL 변형·grade 오기 방지)
             data["source"] = {
                 "name": article_data.get('source_name') or '구글 뉴스',
                 "url": article_data.get('original_url') or article_data['link'],
                 "title": article_data.get('title', ''),  # 중복 기사 방지용 원문 제목
             }
+            data["grade"] = grade_value
 
             if _meets_minimum_floor(data, target_count, spec["check"]):
                 unsupported = find_unsupported_numbers(data, article_data)
@@ -1175,11 +1194,14 @@ def main():
     print(f"📊 이번 실행 Gemini 호출 횟수: {_gemini_call_count}회 (상한 {MAX_GEMINI_CALLS}회)")
 
 def run_pipeline(today_str):
-    theme_name, search_query = get_today_theme_and_query()
+    theme_name, search_query = get_today_theme_and_query(today_str)
     print(f"✅ 오늘의 테마: {theme_name} (검색어: {search_query})")
 
     standards_csv = fetch_standards_csv()
-    filtered_standards = filter_standards_by_theme(standards_csv, theme_name)
+    filtered_standards_by_grade = {
+        "3-4": filter_standards_by_theme(standards_csv, theme_name, "3-4"),
+        "5-6": filter_standards_by_theme(standards_csv, theme_name, "5-6"),
+    }
     
     print("🔍 구글 뉴스에서 관련 기사를 검색 중입니다...")
     raw_candidates = fetch_news_by_query(search_query, limit=10)
@@ -1219,7 +1241,10 @@ def run_pipeline(today_str):
         for grade in grades_to_generate:
             print(f"  🤖 {grade['text']} 수준으로 팩트 기반 변환 중...")
             
-            ai_generated_json = rewrite_article_for_kids(raw_art, theme_name, grade['text'], grade['value'], filtered_standards)
+            ai_generated_json = rewrite_article_for_kids(
+                raw_art, theme_name, grade['text'], grade['value'],
+                filtered_standards_by_grade.get(grade['value'], "")
+            )
             
             if ai_generated_json:
                 final_articles.append(ai_generated_json)

@@ -112,7 +112,9 @@ export default function App() {
   }, []);
 
   // 날짜, 학년, 검색어가 바뀌면 항상 첫 번째(1면) 기사로 리셋
+  // (단, 검색 결과에서 특정 면을 지정해 여는 중이면 fetchBriefing이 인덱스를 맞추도록 유지)
   useEffect(() => {
+    if (pendingPickRef.current) return;
     setCurrentArticleIndex(0);
   }, [currentDate, selectedGrade, searchTerm]);
 
