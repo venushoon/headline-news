@@ -706,6 +706,24 @@ export default function App() {
                       {article.lede}
                     </blockquote>
 
+                    {article.image && article.image.url && (
+                      <figure className="font-sans">
+                        <img
+                          src={article.image.url}
+                          alt={article.image.caption || article.title}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="w-full max-h-[420px] object-cover rounded border border-gray-200"
+                          onError={(e) => { e.currentTarget.closest('figure').style.display = 'none'; }}
+                        />
+                        <figcaption className="text-xs text-gray-500 mt-2 leading-relaxed">
+                          {article.image.caption}
+                          {article.image.caption ? ' ' : ''}
+                          (사진: {article.source?.name || '원문 기사'})
+                        </figcaption>
+                      </figure>
+                    )}
+
                     <div className="space-y-4" style={{ fontSize: `${fontSize}px` }}>
                       {article.body && article.body.map((pObj, pIdx) => (
                         <p 
@@ -716,6 +734,48 @@ export default function App() {
                         </p>
                       ))}
                     </div>
+
+                    {article.visual && Array.isArray(article.visual.items) && article.visual.items.length >= 2 && (
+                      <div className="bg-gray-50 p-4 rounded border border-gray-200 font-sans">
+                        <h3 className="font-bold text-sm md:text-base text-gray-800 mb-3">
+                          📊 {article.visual.title}
+                          {article.visual.unit ? <span className="text-xs text-gray-500 font-normal"> (단위: {article.visual.unit})</span> : null}
+                        </h3>
+                        {article.visual.type === 'table' ? (
+                          <table className="w-full text-sm md:text-base border-collapse">
+                            <tbody>
+                              {article.visual.items.map((item, iIdx) => (
+                                <tr key={iIdx} className="border-b border-gray-200 last:border-0">
+                                  <td className="py-2 pr-3 text-gray-700">{item.label}</td>
+                                  <td className="py-2 text-right font-bold text-gray-900">
+                                    {Number(item.value).toLocaleString()}{article.visual.unit}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        ) : (
+                          <div className="space-y-2">
+                            {article.visual.items.map((item, iIdx) => {
+                              const max = Math.max(...article.visual.items.map((x) => Number(x.value) || 0), 1);
+                              const pct = Math.max(4, Math.round(((Number(item.value) || 0) / max) * 100));
+                              return (
+                                <div key={iIdx} className="flex items-center gap-2 text-xs md:text-sm">
+                                  <span className="w-24 md:w-32 shrink-0 text-right text-gray-700">{item.label}</span>
+                                  <span className="flex-1 bg-gray-200 rounded h-6 overflow-hidden">
+                                    <span className="block h-full bg-amber-500 rounded" style={{ width: `${pct}%` }} />
+                                  </span>
+                                  <span className="w-20 shrink-0 font-bold text-gray-900">
+                                    {Number(item.value).toLocaleString()}{article.visual.unit}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <p className="text-xs text-gray-400 mt-3">원문 기사에 적힌 숫자로 만든 {article.visual.type === 'table' ? '표' : '그래프'}예요.</p>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8 pt-6 border-t border-gray-200 font-sans">
                       {article.vocabularies && article.vocabularies.length > 0 && (
