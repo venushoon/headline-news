@@ -380,20 +380,121 @@ def _decode_html_bytes(raw, content_type_charset):
             return text
     return raw.decode("utf-8", errors="replace")
 
-def fetch_original_text(url, max_chars=2800):
-    """원문 페이지에서 본문 텍스트 추출. 실패/과소 시 빈 문자열."""
+# 대표 사진으로 쓰면 안 되는 이미지 주소 조각 (로고·아이콘·광고·프로필 등)
+_IMAGE_EXCLUDE = ("logo", "icon", "sprite", "avatar", "profile", "banner",
+                  "advert", "/ads/", "blank", "placeholder", "favicon")
+
+def _usable_image_url(raw_url, base_url):
+    """사진 주소로 쓸 만한지 검사하고 절대 주소로 바꿔 돌려준다. 아니면 None."""
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    url = urllib.parse.urljoin(base_url, html.unescape(raw_url.strip()))
+    if not url.startswith(("http://", "https://")):
+        return None
+    low = url.lower()
+    if any(x in low for x in _IMAGE_EXCLUDE):
+        return None
+    if low.split("?")[0].endswith((".svg", ".gif", ".ico")):
+        return None
+    return url
+
+class _ImageExtractor(HTMLParser):
+    """원문 페이지에서 대표 사진 후보를 모은다.
+    우선순위: og:image > twitter:image > 본문 첫 <img> (캡션·alt 포함)."""
+    def __init__(self):
+        super().__init__()
+        self.og_image = ""
+        self.og_caption = ""
+        self.twitter_image = ""
+        self.body_images = []  # (src, alt)
+        self._in_figcaption = False
+        self._caption_buf = []
+        self.captions = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            key = (a.get("property") or a.get("name") or "").lower()
+            content = a.get("content") or ""
+            if key == "og:image" and not self.og_image:
+                self.og_image = content
+            elif key in ("og:image:alt", "twitter:image:alt") and not self.og_caption:
+                self.og_caption = content
+            elif key == "twitter:image" and not self.twitter_image:
+                self.twitter_image = content
+        elif tag == "img":
+            src = a.get("src") or a.get("data-src") or a.get("data-original") or ""
+            # 너비·높이가 작게 적힌 장식용 이미지는 제외
+            try:
+                w = int(re.sub(r"[^0-9]", "", a.get("width") or "") or 0)
+                h = int(re.sub(r"[^0-9]", "", a.get("height") or "") or 0)
+            except ValueError:
+                w = h = 0
+            if (w and w < 300) or (h and h < 150):
+                return
+            if src:
+                self.body_images.append((src, (a.get("alt") or "").strip()))
+        elif tag == "figcaption":
+            self._in_figcaption = True
+            self._caption_buf = []
+
+    def handle_endtag(self, tag):
+        if tag == "figcaption" and self._in_figcaption:
+            self._in_figcaption = False
+            text = " ".join("".join(self._caption_buf).split())
+            if text:
+                self.captions.append(text)
+
+    def handle_data(self, data):
+        if self._in_figcaption:
+            self._caption_buf.append(data)
+
+def extract_article_image(html_text, base_url):
+    """원문 HTML에서 대표 사진 {url, caption}을 뽑는다. 없으면 None.
+    사진 파일은 복사하지 않고 원본 주소를 참조한다 (비용 0, 출처는 화면에 표기)."""
+    try:
+        parser = _ImageExtractor()
+        parser.feed(html_text)
+    except Exception:
+        return None
+    caption = " ".join((parser.og_caption or "").split())[:200]
+    for raw in (parser.og_image, parser.twitter_image):
+        url = _usable_image_url(raw, base_url)
+        if url:
+            if not caption and parser.captions:
+                caption = parser.captions[0][:200]
+            return {"url": url, "caption": caption}
+    for src, alt in parser.body_images:
+        url = _usable_image_url(src, base_url)
+        if url:
+            cap = caption or " ".join(alt.split())[:200]
+            if not cap and parser.captions:
+                cap = parser.captions[0][:200]
+            return {"url": url, "caption": cap}
+    return None
+
+def fetch_original_page(url, max_chars=2800):
+    """원문 페이지에서 (본문 텍스트, 대표 사진)을 함께 추출한다.
+    실패/과소 시 본문은 빈 문자열, 사진은 None일 수 있다."""
     try:
         req = urllib.request.Request(url, headers=BROWSER_UA)
         with urllib.request.urlopen(req, timeout=15) as resp:
             raw = resp.read(2_000_000)
             charset = resp.headers.get_content_charset()
-        html = _decode_html_bytes(raw, charset)
+            final_url = resp.geturl()
+        html_text = _decode_html_bytes(raw, charset)
         parser = _ParagraphExtractor()
-        parser.feed(html)
+        parser.feed(html_text)
         text = "\n".join(parser.paragraphs)
-        return text[:max_chars] if len(text) >= 400 else ""
+        text = text[:max_chars] if len(text) >= 400 else ""
+        image = extract_article_image(html_text, final_url)
+        return text, image
     except Exception:
-        return ""
+        return "", None
+
+def fetch_original_text(url, max_chars=2800):
+    """원문 페이지에서 본문 텍스트 추출. 실패/과소 시 빈 문자열."""
+    return fetch_original_page(url, max_chars)[0]
 
 # 본문 확보를 시도할 후보 수 상한 (HTTP라 무료지만 실행 시간 보호)
 MAX_FULLTEXT_ATTEMPTS = 6
@@ -406,7 +507,9 @@ def _fetch_fulltext_for(art):
     if not original_url:
         return False
     art["original_url"] = original_url
-    text = fetch_original_text(original_url)
+    text, image = fetch_original_page(original_url)
+    if image:
+        art["image"] = image
     if text:
         art["content"] = text
         return True
@@ -969,6 +1072,46 @@ def find_unsupported_numbers(data, article_data):
                         + [b["p"] for b in data.get("body", []) if _is_valid_paragraph(b)])
     return sorted(_numbers_in(out_text) - _numbers_in(source_text))
 
+def sanitize_visual(data, article_data):
+    """AI가 만든 표·그래프(visual)를 검증해 안전한 형태로 돌려준다. 부적합하면 None.
+    - type은 bar(막대그래프) 또는 table(표), 항목 2~5개, 같은 단위
+    - 모든 숫자는 원문(제목·요약·본문)에 실제로 적힌 숫자여야 한다
+      (한 자리 숫자는 _numbers_in 기준과 같이 검증에서 제외)
+    기사 자체를 버리지 않고, 검증에 걸리면 그래프만 뺀다."""
+    visual = data.get("visual") if isinstance(data, dict) else None
+    if not isinstance(visual, dict):
+        return None
+    vtype = visual.get("type")
+    if vtype not in ("bar", "table"):
+        return None
+    title = " ".join(str(visual.get("title") or "").split())[:60]
+    unit = " ".join(str(visual.get("unit") or "").split())[:12]
+    items = visual.get("items")
+    if not title or not isinstance(items, list) or not (2 <= len(items) <= 5):
+        return None
+    source_text = " ".join([article_data.get("title", ""),
+                            article_data.get("description", ""),
+                            article_data.get("content", "")])
+    source_numbers = _numbers_in(source_text)
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        label = " ".join(str(item.get("label") or "").split())[:24]
+        value = item.get("value")
+        if not label or isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if value != value or value in (float("inf"), float("-inf")) or value < 0:
+            return None
+        # 원문에 없는 숫자가 섞이면 그래프 전체를 버린다 (부분 수정은 사실 왜곡 위험)
+        token = ("%g" % value)
+        if len(token.replace(".", "").replace("-", "")) >= 2 and token not in source_numbers:
+            return None
+        clean.append({"label": label, "value": value})
+    if vtype == "bar" and max(i["value"] for i in clean) <= 0:
+        return None
+    return {"type": vtype, "title": title, "unit": unit, "items": clean}
+
 # ==========================================
 # 4. 제미나이(Gemini) AI 기사 '변환' 로직
 # ==========================================
@@ -1025,7 +1168,8 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
     2. 문체: 실제 신문 기사와 같은 객관적인 평어체(~다., ~밝혔다, ~전망이다 등) 사용. 대화체나 존댓말 금지.
     3. 분량 및 구조: body는 반드시 {target_count}개의 문단(p)으로 구성하며, 문단의 역할은 순서대로 [{roles_text}] 이다. {spec['sentences']}으로 작성할 것. body를 비워두거나 문단 개수를 어기는 것은 절대 금지. 특히, 첫 번째 문단(body[0])은 반드시 '누가, 언제, 어디서, 무엇을, 어떻게, 왜(육하원칙)' 했는지가 명확하게 드러나는 핵심 요약(리드문)으로 작성할 것.
     4. 성취기준 매칭: [성취기준 후보]로 제공된 CSV 데이터를 검토해 보고 이 기사와 완벽하게 일치하면 standards 배열에 추가, 없으면 빈 배열([])로 둘 것.
-    5. 난이도 ({grade_text} 기준 — 반드시 지킬 것):
+    5. 표·그래프(visual): 원문에 같은 단위로 비교할 수 있는 숫자가 2~5개 있을 때만 만든다. 숫자는 원문에 적힌 그대로만 쓰고, 계산해서 새 숫자를 만들거나 없는 숫자를 지어내지 않는다. 비교할 숫자가 없으면 visual은 반드시 null로 둔다. type은 크기 비교면 "bar", 목록 정리는 "table"로 하고, label은 어린이가 이해할 짧은 말로 쓴다.
+    6. 난이도 ({grade_text} 기준 — 반드시 지킬 것):
 {level_rules_block}
        - 본문 전체 분량은 {total_min}~{total_max}자 사이로 맞춘다.
 
@@ -1047,6 +1191,7 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
         "vocabularies": [
             {{"word": "단어", "meaning": "뜻풀이"}}
         ],
+        "visual": {{"type": "bar", "title": "그래프 제목", "unit": "단위", "items": [{{"label": "항목", "value": 12}}, {{"label": "항목2", "value": 34}}]}},
         "think": "생각해볼 질문",
         "tags": ["태그1", "태그2"],
         "standards": [
@@ -1102,6 +1247,9 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
                 "title": article_data.get('title', ''),  # 중복 기사 방지용 원문 제목
             }
             data["grade"] = grade_value
+            # 대표 사진은 원문에서 뽑은 값을 그대로 쓰고, 표·그래프는 숫자 검증을 통과한 것만 남긴다
+            data["image"] = article_data.get("image")
+            data["visual"] = sanitize_visual(data, article_data)
 
             if _meets_minimum_floor(data, target_count, spec["check"]):
                 unsupported = find_unsupported_numbers(data, article_data)
