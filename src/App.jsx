@@ -345,7 +345,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f7f5f0] text-gray-900 p-2 sm:p-4 md:p-8 relative">
+    <div className="news-page min-h-screen bg-[#f7f5f0] text-gray-900 p-2 sm:p-4 md:p-8 relative">
       <style>{`
         .news-typography h2, .news-typography blockquote, .news-typography p {
           font-family: 'Nanum Myeongjo', 'Batang', serif;
@@ -366,23 +366,36 @@ export default function App() {
         }
 
         @media print {
-          @page { margin: 12mm; }
+          @page { size: A4; margin: 10mm; }
           body { background-color: white !important; }
+          /* 여백·화면 높이 때문에 빈 둘째 장이 생기지 않게 한다 */
+          .news-page { min-height: 0 !important; padding: 0 !important; background: white !important; }
           .hide-on-print { display: none !important; }
           .show-on-print { display: flex !important; }
 
           .max-w-4xl { max-width: 100% !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
 
-          /* 💡 인쇄 시에만 낱말 도우미/생각해보기 2단 구성을 해제해 생각해보기가 전체 폭을 사용하도록 함 */
-          .grid-cols-1.md\\:grid-cols-2 { display: block !important; }
+          /* 💡 A4 1장 학습지: 화면 글자 크기 조절값과 무관하게 인쇄 크기 고정 */
+          .news-typography > * + * { margin-top: 8px !important; }
+          .news-typography h2 { font-size: 17pt !important; line-height: 1.35 !important; }
+          .news-typography blockquote { font-size: 11pt !important; line-height: 1.5 !important; padding: 4px 10px !important; }
+          .news-typography .news-body { font-size: 11.5pt !important; }
+          .news-typography .news-body > * + * { margin-top: 4px !important; }
+          .news-typography .news-body p { line-height: 1.55 !important; }
 
-          /* 💡 한 페이지 안에 들어가도록 간격/줄간격 압축 */
-          .news-typography p { line-height: 1.5 !important; margin-bottom: 4px; }
-          .space-y-6 > * + * { margin-top: 12px !important; }
-          .space-y-4 > * + * { margin-top: 8px !important; }
-          .mt-8 { margin-top: 12px !important; }
-          .pt-6 { padding-top: 8px !important; }
-          blockquote { padding: 6px 12px !important; margin: 4px 0 !important; }
+          /* 낱말 도우미 → 생각해 보기 순서로 전체 폭 사용 */
+          .news-extra { display: block !important; margin-top: 8px !important; padding-top: 8px !important; }
+          .news-extra > * { padding: 8px 10px !important; }
+          .news-extra > * + * { margin-top: 8px !important; }
+          .news-extra ul { font-size: 9.5pt !important; columns: 2; column-gap: 16px; }
+          .news-extra li { break-inside: avoid; margin: 0 0 2px !important; }
+
+          .news-visual { padding: 8px 10px !important; break-inside: avoid; }
+          .news-visual h3 { margin-bottom: 4px !important; }
+          .news-visual td { padding-top: 2px !important; padding-bottom: 2px !important; font-size: 9pt !important; }
+          .news-visual .space-y-2 > * + * { margin-top: 3px !important; }
+          .news-visual .h-6 { height: 12px !important; }
+          .news-visual * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 
           /* 💡 생각해보기 박스 + 작성란을 한 덩어리로 묶어 페이지 분리 방지 */
           .think-with-answer {
@@ -392,7 +405,7 @@ export default function App() {
 
           .print-only-blank {
             display: block !important;
-            height: 120px;
+            height: 140px;
             border: 1px solid #333;
             margin-top: 8px;
             page-break-inside: avoid;
@@ -660,7 +673,7 @@ export default function App() {
           ) : (
             <>
               {/* 기사 탭 네비게이션 (인쇄 시 숨김) */}
-              <div className="flex space-x-2 mb-6 border-b-2 border-gray-300 pb-0 hide-on-print font-sans overflow-x-auto whitespace-nowrap">
+              <div className="flex space-x-2 mb-6 border-b-2 border-gray-300 pb-0 hide-on-print font-sans flex-wrap">
                 {filteredArticles.map((art, idx) => (
                   <button
                     key={idx}
@@ -707,7 +720,7 @@ export default function App() {
                     </blockquote>
 
                     {article.image && article.image.url && (
-                      <figure className="font-sans">
+                      <figure className="font-sans hide-on-print">
                         <img
                           src={article.image.url}
                           alt={article.image.caption || article.title}
@@ -724,7 +737,7 @@ export default function App() {
                       </figure>
                     )}
 
-                    <div className="space-y-4" style={{ fontSize: `${fontSize}px` }}>
+                    <div className="news-body space-y-4" style={{ fontSize: `${fontSize}px` }}>
                       {article.body && article.body.map((pObj, pIdx) => (
                         <p 
                           key={pIdx} 
@@ -736,7 +749,7 @@ export default function App() {
                     </div>
 
                     {article.visual && Array.isArray(article.visual.items) && article.visual.items.length >= 2 && (
-                      <div className="bg-gray-50 p-4 rounded border border-gray-200 font-sans">
+                      <div className="news-visual bg-gray-50 p-4 rounded border border-gray-200 font-sans">
                         <h3 className="font-bold text-sm md:text-base text-gray-800 mb-3">
                           📊 {article.visual.title}
                           {article.visual.unit ? <span className="text-xs text-gray-500 font-normal"> (단위: {article.visual.unit})</span> : null}
@@ -777,7 +790,7 @@ export default function App() {
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8 pt-6 border-t border-gray-200 font-sans">
+                    <div className="news-extra grid grid-cols-1 md:grid-cols-2 gap-6 mt-8 pt-6 border-t border-gray-200 font-sans">
                       {article.vocabularies && article.vocabularies.length > 0 && (
                         <div className="bg-gray-50 p-4 rounded border border-gray-200">
                           <h3 className="font-bold text-sm text-gray-800 mb-2 flex items-center gap-1.5">
