@@ -132,7 +132,7 @@ def init_services():
         print("\n⚠️ [오류] .env 파일에서 'GEMINI_API_KEY'를 찾을 수 없습니다.\n")
         sys.exit(1)
     # 응답이 없는 호출 하나가 실행 전체를 붙잡지 않도록 시간 제한을 둔다 (밀리초)
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
 
     if not firebase_admin._apps:
         try:
@@ -1244,7 +1244,10 @@ def find_unsupported_numbers(data, article_data):
     unsupported = set()
     for expr in _NUM_EXPR_RE.findall(out_text):
         if _expr_value(expr) not in source_values:
-            unsupported |= {n for n in _numbers_in(expr) if float(n) not in source_values}
+            tokens = {n for n in _numbers_in(expr) if float(n) not in source_values}
+            if not tokens and re.match(r"\d[조억만천]", expr):
+                tokens = {expr.strip()}  # '4만'처럼 한 자리 숫자에 단위가 붙은 큰 수
+            unsupported |= tokens
     return sorted(unsupported)
 
 def _squash(text):
@@ -1555,7 +1558,7 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
             f"아래 이전 원고는 정확하지만 본문이 {total}자로 짧습니다. {total_min}자 이상이 되도록, 원문에 있는데 "
             "빠뜨린 사실(배경, 까닭, 구체적인 사례, 관련된 사람의 말)을 골라 {0} 써서 보완하세요. "
             "원문에 없는 내용은 절대 덧붙이지 말고, 한 문장의 길이는 늘리지 마세요.\n[이전 원고]\n{1}"
-            .format(spec["sentences"] + "으로", draft))
+            .format(sentences_rule + "으로", draft))
 
     if fallback:
         print("  📥 원문에 없는 숫자 1개가 남았지만 더 나은 원고가 없어 채택합니다.")
@@ -1619,12 +1622,10 @@ def main():
         if published:
             print(f"🧩 {today_str} 신문에 모자란 기사가 있어 채웁니다: {missing}")
 
-    stopped = None
     articles = [] if force else list(published)
     try:
         run_pipeline(today_str, articles)
     except QuotaExceededError as e:
-        stopped = e
         print(f"\n⛔ 무료 쿼터 보호로 기사 생성을 멈춥니다: {e}")
 
     if force and len(articles) < len(published):
@@ -1637,10 +1638,10 @@ def main():
     missing = _missing_by_grade(articles)
     if missing:
         print(f"::warning::{today_str} 신문에 모자란 기사가 있습니다: {missing} — 다음 실행에서 채웁니다.")
-        # 한도·과부하로 멈췄거나 한 학년이 통째로 비었으면 비정상 종료해 워크플로우가 곧바로 재시도하게 한다
-        # (끝내 실패하면 [발행 실패] 이슈가 생긴다). 한 면만 모자란 날은 뒤의 확인 실행이 채운다.
-        if stopped or any(n >= ARTICLES_PER_GRADE for n in missing.values()):
-            sys.exit(1)
+        # 한 면만 모자라도 비정상 종료해, 워크플로우가 8분 뒤 부족분만 다시 만들게 한다
+        # (예약된 확인 실행은 몇 시간씩 밀리는 날이 있어 아침 전에 채우지 못한다).
+        # 세 번 다 못 채우면 [발행 실패] 이슈로 알리고, 그날의 확인 실행이 이어서 시도한다.
+        sys.exit(1)
 
 def publish(today_str, articles):
     theme_name, _ = get_today_theme_and_query(today_str)
@@ -1695,8 +1696,15 @@ def run_pipeline(today_str, articles):
             if grade["value"] not in missing or _already_used(raw_art, articles, grade["value"]):
                 continue
             print(f"  🤖 {grade['text']} 수준으로 팩트 기반 변환 중...")
-            article = rewrite_article_for_kids(
-                raw_art, theme_name, grade['text'], grade['value'], standards)
+            try:
+                article = rewrite_article_for_kids(
+                    raw_art, theme_name, grade['text'], grade['value'], standards)
+            except QuotaExceededError:
+                raise
+            except Exception as e:
+                # 예상 못 한 응답 하나 때문에 이미 완성한 기사까지 잃지 않도록 예비 기사로 넘어간다
+                print(f"  ⚠️ 기사 처리 중 오류로 건너뜁니다: {type(e).__name__}: {str(e)[:150]}")
+                article = None
             if article:
                 articles.append(article)
 
