@@ -53,6 +53,132 @@ const writeArchiveCache = (list) => {
   }
 };
 
+// 인쇄용 학습지 스타일. 인쇄할 때(@media print)와, 인쇄 직전에 높이를 잴 때 똑같이 쓴다.
+// --print-* 값은 fitPrintToOnePage()가 기사마다 정한다 (여기 적힌 기본값은 이를 쓰지 못할 때의 안전값).
+const PRINT_RULES = `
+  body { background-color: white !important; }
+  /* 여백·화면 높이 때문에 빈 둘째 장이 생기지 않게 한다 */
+  .news-page { min-height: 0 !important; padding: 0 !important; background: white !important; zoom: var(--print-zoom, 1); }
+  .hide-on-print { display: none !important; }
+  .show-on-print { display: flex !important; margin-bottom: 10px !important; }
+  .max-w-4xl { max-width: 100% !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+
+  /* 화면 글자 크기 조절값과 무관하게 인쇄 크기 고정 */
+  .news-typography > * + * { margin-top: 8px !important; }
+  .news-typography h2 { font-size: calc(17pt * var(--print-scale, 0.9)) !important; line-height: 1.35 !important; }
+  .news-typography blockquote { font-size: calc(11pt * var(--print-scale, 0.9)) !important; line-height: 1.5 !important; padding: 4px 10px !important; }
+  .news-typography .news-body { font-size: calc(11.5pt * var(--print-scale, 0.9)) !important; }
+  .news-typography .news-body > * + * { margin-top: 4px !important; }
+  .news-typography .news-body p { line-height: 1.55 !important; }
+
+  /* 사진: 본문 오른쪽에 작게 두고 글이 옆으로 흐르게 한다. 잘라 내지 않고 전체를 보여 준다 */
+  .news-typography .news-photo { float: right; width: var(--print-photo-w, 54mm); margin: 10px 0 6px 14px !important; }
+  .news-photo img { width: auto !important; max-width: 100% !important; max-height: var(--print-photo-h, 38mm) !important; margin: 0 auto; object-fit: contain !important; border-radius: 0 !important; }
+  .news-photo figcaption { margin-top: 3px !important; font-size: 7.5pt !important; line-height: 1.35 !important; color: #444 !important; }
+  /* 사진 옆 좁은 단에서는 양끝 맞춤이 낱말 사이를 벌리므로 왼쪽 맞춤으로 둔다 */
+  .news-photo ~ .news-body p { text-align: left !important; }
+  .news-photo .photo-caption { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+
+  .news-visual { clear: both; padding: 8px 10px !important; break-inside: avoid; }
+  .news-visual h3 { margin-bottom: 4px !important; font-size: 10pt !important; }
+  .news-visual td { padding-top: 2px !important; padding-bottom: 2px !important; font-size: 9pt !important; }
+  .news-visual .space-y-2 > * + * { margin-top: 3px !important; }
+  .news-visual .space-y-2 > * { font-size: 9pt !important; }
+  .news-visual .space-y-2 > * > :first-child { width: 38mm !important; }
+  .news-visual .space-y-2 > * > :last-child { width: auto !important; min-width: 18mm; white-space: nowrap; }
+  .news-visual .h-6 { height: 12px !important; }
+  .news-visual > p { margin-top: 4px !important; font-size: 7.5pt !important; }
+  .news-visual * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+
+  /* 낱말 도우미 → 생각해 보기 순서로 전체 폭 사용 */
+  .news-extra { clear: both; display: block !important; margin-top: 8px !important; padding-top: 8px !important; }
+  .news-extra > * { padding: 8px 10px !important; }
+  .news-extra > * + * { margin-top: 8px !important; }
+  .news-extra h3 { margin-bottom: 4px !important; font-size: 10pt !important; }
+  .news-extra ul { font-size: 9.5pt !important; columns: 2; column-gap: 16px; }
+  .news-extra li { break-inside: avoid; margin: 0 0 2px !important; }
+  .news-extra .think-with-answer > p { font-size: 9.5pt !important; }
+
+  /* 생각해 보기 + 작성란은 한 덩어리로 (페이지 분리 방지) */
+  .think-with-answer { break-inside: avoid; page-break-inside: avoid; }
+  .print-only-blank { display: block !important; height: var(--print-blank-h, 26mm); border: 1px solid #333; margin-top: 8px; page-break-inside: avoid; }
+  .print-only-blank::before {
+    content: "생각해 보기 작성란"; display: block; padding: 4px 10px; background: #eee;
+    font-size: 10px; font-weight: bold; color: #333; border-bottom: 1px solid #333;
+  }
+`;
+
+// A4 한 장(여백 10mm)에 들어갈 때까지 차례로 줄인다: 사진 → 작성란 → 글자
+const PRINT_WIDTH_MM = 190;
+const PRINT_HEIGHT_MM = 272; // 실제 277mm에서 브라우저별 차이를 감안한 여유를 뺀 값
+const PRINT_STEPS = [
+  { photoW: 78, photoH: 58, blank: 36, scale: 1 },
+  { photoW: 68, photoH: 50, blank: 36, scale: 1 },
+  { photoW: 60, photoH: 42, blank: 32, scale: 1 },
+  { photoW: 54, photoH: 36, blank: 28, scale: 0.95 },
+  { photoW: 50, photoH: 32, blank: 25, scale: 0.9 },
+  { photoW: 46, photoH: 28, blank: 22, scale: 0.85 },
+  { photoW: 42, photoH: 25, blank: 20, scale: 0.78 },
+];
+const PRINT_BLANK_MAX_MM = 70;
+// 그래도 넘치는 드문 경우에만 종이 전체를 이 비율로 축소한다
+const PRINT_ZOOMS = [1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65];
+
+const fitPrintToOnePage = () => {
+  const page = document.querySelector('.news-page');
+  if (!page || !page.querySelector('.news-typography')) return;
+  const vars = document.documentElement.style;
+  // 화면에 인쇄 스타일을 잠깐 입혀 높이를 잰다 (같은 작업 안에서 되돌리므로 화면에는 보이지 않는다)
+  const probe = document.createElement('style');
+  probe.textContent = `@media screen { ${PRINT_RULES} .news-page { position: absolute !important; width: calc(${PRINT_WIDTH_MM}mm / var(--print-zoom, 1)) !important; } }`;
+  document.head.appendChild(probe);
+  try {
+    // 남는 높이(mm). 폭이 항상 종이 폭이 되므로 폭과의 비율로 환산한다
+    const spareHeight = () => {
+      const box = page.getBoundingClientRect();
+      return PRINT_HEIGHT_MM - (box.height * PRINT_WIDTH_MM) / box.width;
+    };
+    const apply = (step, zoom) => {
+      vars.setProperty('--print-photo-w', `${step.photoW}mm`);
+      vars.setProperty('--print-photo-h', `${step.photoH}mm`);
+      vars.setProperty('--print-blank-h', `${step.blank}mm`);
+      vars.setProperty('--print-scale', String(step.scale));
+      vars.setProperty('--print-zoom', String(zoom));
+    };
+    const smallest = PRINT_STEPS[PRINT_STEPS.length - 1];
+    const tries = [
+      ...PRINT_STEPS.map((step) => [step, 1]),
+      ...PRINT_ZOOMS.slice(1).map((zoom) => [smallest, zoom]),
+    ];
+    for (const [step, zoom] of tries) {
+      apply(step, zoom);
+      const spare = spareHeight();
+      if (spare >= 0) {
+        // 남는 자리는 작성란을 넓혀 채운다
+        vars.setProperty('--print-blank-h', `${Math.min(PRINT_BLANK_MAX_MM, step.blank + spare)}mm`);
+        break;
+      }
+    }
+  } finally {
+    probe.remove();
+  }
+};
+
+// 사진이 아직 내려받는 중이면 잠시(최대 3초) 기다렸다가 인쇄한다
+const printArticle = async () => {
+  const img = document.querySelector('.news-photo img');
+  if (img && !img.complete) {
+    await Promise.race([
+      new Promise((resolve) => {
+        img.addEventListener('load', resolve, { once: true });
+        img.addEventListener('error', resolve, { once: true });
+      }),
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
+  }
+  window.print();
+};
+
 export default function App() {
   const [articles, setArticles] = useState([]);
   // 해당 날짜 문서 자체가 있는지 여부 (null=아직 모름) — '발행 전'과 '학년 기사 없음'을 구분한다
@@ -86,6 +212,12 @@ export default function App() {
     todayRef.current = dateStr;
     setCurrentDate(dateStr);
     fetchBriefing(dateStr);
+  }, []);
+
+  // 인쇄 버튼·브라우저 메뉴·단축키 어느 쪽으로 인쇄해도 한 장에 맞춘다
+  useEffect(() => {
+    window.addEventListener('beforeprint', fitPrintToOnePage);
+    return () => window.removeEventListener('beforeprint', fitPrintToOnePage);
   }, []);
 
   // 자정을 넘겨 탭을 켜 둔 경우: 탭이 다시 보일 때 '오늘'이 바뀌었으면 새 날짜로 갱신
@@ -367,59 +499,7 @@ export default function App() {
 
         @media print {
           @page { size: A4; margin: 10mm; }
-          body { background-color: white !important; }
-          /* 여백·화면 높이 때문에 빈 둘째 장이 생기지 않게 한다 */
-          .news-page { min-height: 0 !important; padding: 0 !important; background: white !important; }
-          .hide-on-print { display: none !important; }
-          .show-on-print { display: flex !important; }
-
-          .max-w-4xl { max-width: 100% !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
-
-          /* 💡 A4 1장 학습지: 화면 글자 크기 조절값과 무관하게 인쇄 크기 고정 */
-          .news-typography > * + * { margin-top: 8px !important; }
-          .news-typography h2 { font-size: 17pt !important; line-height: 1.35 !important; }
-          .news-typography blockquote { font-size: 11pt !important; line-height: 1.5 !important; padding: 4px 10px !important; }
-          .news-typography .news-body { font-size: 11.5pt !important; }
-          .news-typography .news-body > * + * { margin-top: 4px !important; }
-          .news-typography .news-body p { line-height: 1.55 !important; }
-
-          /* 낱말 도우미 → 생각해 보기 순서로 전체 폭 사용 */
-          .news-extra { display: block !important; margin-top: 8px !important; padding-top: 8px !important; }
-          .news-extra > * { padding: 8px 10px !important; }
-          .news-extra > * + * { margin-top: 8px !important; }
-          .news-extra ul { font-size: 9.5pt !important; columns: 2; column-gap: 16px; }
-          .news-extra li { break-inside: avoid; margin: 0 0 2px !important; }
-
-          .news-visual { padding: 8px 10px !important; break-inside: avoid; }
-          .news-visual h3 { margin-bottom: 4px !important; }
-          .news-visual td { padding-top: 2px !important; padding-bottom: 2px !important; font-size: 9pt !important; }
-          .news-visual .space-y-2 > * + * { margin-top: 3px !important; }
-          .news-visual .h-6 { height: 12px !important; }
-          .news-visual * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
-
-          /* 💡 생각해보기 박스 + 작성란을 한 덩어리로 묶어 페이지 분리 방지 */
-          .think-with-answer {
-            break-inside: avoid;
-            page-break-inside: avoid;
-          }
-
-          .print-only-blank {
-            display: block !important;
-            height: 140px;
-            border: 1px solid #333;
-            margin-top: 8px;
-            page-break-inside: avoid;
-          }
-          .print-only-blank::before {
-            content: "생각해 보기 작성란";
-            display: block;
-            padding: 4px 10px;
-            background: #eee;
-            font-size: 10px;
-            font-weight: bold;
-            color: #333;
-            border-bottom: 1px solid #333;
-          }
+          ${PRINT_RULES}
         }
       `}</style>
 
@@ -550,7 +630,7 @@ export default function App() {
               </button>
 
               <button 
-                onClick={() => window.print()} 
+                onClick={printArticle} 
                 title="기사 인쇄 및 PDF 저장"
                 className="p-1.5 hover:bg-gray-100 rounded border border-gray-300 text-sm bg-white cursor-pointer"
               >
@@ -720,18 +800,16 @@ export default function App() {
                     </blockquote>
 
                     {article.image && article.image.url && (
-                      <figure className="font-sans hide-on-print">
+                      <figure className="news-photo font-sans">
                         <img
                           src={article.image.url}
                           alt={article.image.caption || article.title}
-                          loading="lazy"
                           referrerPolicy="no-referrer"
                           className="w-full max-h-[420px] object-cover rounded border border-gray-200"
                           onError={(e) => { e.currentTarget.closest('figure').style.display = 'none'; }}
                         />
                         <figcaption className="text-xs text-gray-500 mt-2 leading-relaxed">
-                          {article.image.caption}
-                          {article.image.caption ? ' ' : ''}
+                          {article.image.caption ? <span className="photo-caption">{article.image.caption} </span> : null}
                           (사진: {article.source?.name || '원문 기사'})
                         </figcaption>
                       </figure>

@@ -911,7 +911,7 @@ BLACKLIST_KEYWORDS = [
     "특가", "세일", "쿠폰", "경품", "당첨", "출시 기념",
     "인터뷰 전문", "[포토]", "[영상]",
     "뉴스 모음", "주요 뉴스", "종합뉴스", "와이드", "이슈 정리",
-    "한주 정리", "주간 브리핑", "톱뉴스", "헤드라인 모음"
+    "한주 정리", "주간 브리핑", "톱뉴스", "헤드라인 모음", "멀티미디어"
 ]
 BLACKLIST_PATTERNS = [
     re.compile(r"^\s*[\[\(【<]\s*(속보|단독|인사|동정|부고|포토|영상|화보)\s*[\]\)】>]"),
@@ -1298,7 +1298,7 @@ def sanitize_visual(data, article_data):
         if value != value or value in (float("inf"), float("-inf")) or value < 0:
             return None
         quote = _squash(evidence).rstrip(".")
-        sentence = next((x for x in sentences if quote in x), None) if len(quote) >= 6 else None
+        sentence = next((x for x in sentences if quote in x), None) if len(quote) >= 4 else None
         if sentence is None or not _evidence_has(evidence, value, unit):
             return None
         used_sentences.add(sentence)
