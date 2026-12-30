@@ -1629,6 +1629,7 @@ def _worksheet_prompt(article, paragraphs, spec, grade_text):
     [공통 규칙]
     - 정답은 반드시 위 기사 본문만 읽고 알 수 있어야 한다. 기사에 없는 지식이 필요하거나 기사에 없는 사실·숫자를 담은 문제는 금지.
     - 정답은 하나로 분명해야 한다. 읽는 사람에 따라 답이 갈리는 문제는 금지.
+    - ox·choice·short는 서로 다른 사실을 묻는다. 한 문제의 문장이나 보기가 다른 문제의 답을 알려 주면 안 된다.
     - {spec['level']}
     - evidence에는 정답의 근거가 되는 본문 문장을 처음부터 끝까지 한 글자도 바꾸지 말고 그대로 옮긴다. (제목·한 줄 요약에서 옮기지 말 것)
 
@@ -1783,11 +1784,21 @@ def _merge_worksheet(kept, new):
     merged["words"] = words
     return merged
 
-def _pick_ox(items, count):
-    """O와 X가 모두 들어가도록 무작위로 count개를 고른다 (AI는 늘 O-X-O 순으로 내므로 순서도 섞는다).
-    안 되면 빈 목록."""
+def _overlap(text, others):
+    """text의 내용이 others 가운데 가장 비슷한 글에 얼마나 들어 있는지 (0~1)."""
+    grams = _bigrams(_loose(text))
+    return max((len(grams & _bigrams(_loose(o))) / len(grams) for o in others), default=0)
+
+def _pick_ox(items, count, others=()):
+    """O와 X가 모두 들어가도록 count개를 고른다. 안 되면 빈 목록.
+    다른 문제(others)와 내용이 가장 덜 겹치는 조합을 골라 서로 답을 알려 주지 않게 하고,
+    AI는 늘 O-X-O 순으로 내므로 순서를 섞는다."""
     combos = [c for c in itertools.combinations(items, count) if len({q["answer"] for q in c}) == 2]
-    return random.sample(random.choice(combos), count) if combos else []
+    if not combos:
+        return []
+    random.shuffle(combos)
+    best = min(combos, key=lambda c: sum(_overlap(q["fix"] or q["question"], others) for q in c))
+    return random.sample(best, count)
 
 def _shortage(sheet, spec):
     """남은 문항이 모자란 부분의 설명 목록."""
@@ -1915,8 +1926,13 @@ def make_worksheet(article):
             continue
         if not problems:
             sheet["words"] = sheet["words"][:spec["words"]]
-            sheet["ox"] = _pick_ox(sheet["ox"], spec["ox"])
-            sheet["choice"] = sheet["choice"][:spec["choice"]]
+            short_text = f"{sheet['short']['question']} {sheet['short']['sample']}"
+            # 중심 내용 문제를 맨 앞에 두고, 나머지는 서술형과 덜 겹치는 것부터
+            sheet["choice"] = sorted(sheet["choice"], key=lambda q: (
+                not _MAIN_IDEA_RE.search(q["question"]),
+                _overlap(q["options"][q["answer"] - 1], [short_text])))[:spec["choice"]]
+            asked = [short_text] + [f"{q['question']} {q['options'][q['answer'] - 1]}" for q in sheet["choice"]]
+            sheet["ox"] = _pick_ox(sheet["ox"], spec["ox"], asked)
             sheet["think"] = _ws_text(article.get("think"))
             # 보기 상자의 낱말 순서 (정답 순서가 드러나지 않게 가나다순)
             sheet["wordBank"] = sorted(w["word"] for w in sheet["words"])

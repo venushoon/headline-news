@@ -55,7 +55,9 @@ jobs:
         run: |
           # 일시 장애(모델 503 등)는 몇 분 뒤 다시 시도한다. 이미 발행된 날은 첫 시도에서 바로 종료(0).
           for i in 1 2 3; do
-            python main.py && exit 0
+            # 성공하면 한 번 더 돌려 빠진 학습지만 채운다 (다 있으면 AI 호출 없이 끝난다).
+            # 확인 실행은 몇 시간씩 밀리는 날이 있어 아침 수업 전에 채우지 못할 수 있다.
+            python main.py && { python main.py || true; exit 0; }
             [ "$i" -lt 3 ] && { echo "::warning::발행 실패 — 8분 뒤 재시도합니다 ($i/3)"; sleep 480; }
           done
           exit 1
