@@ -3,6 +3,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { collection, getDocs, doc, getDoc, query, orderBy, limit } from 'firebase/firestore';
 // Firebase 초기화는 firebase.js 한 곳에서만 한다
 import { db, initError } from './firebase.js';
+import { printWhenReady } from './printWhenReady.js';
+import Worksheet from './Worksheet.jsx';
 
 // 로컬 날짜 파싱 헬퍼 함수
 const parseLocalDate = (dateStr) => {
@@ -164,20 +166,7 @@ const fitPrintToOnePage = () => {
   }
 };
 
-// 사진이 아직 내려받는 중이면 잠시(최대 3초) 기다렸다가 인쇄한다
-const printArticle = async () => {
-  const img = document.querySelector('.news-photo img');
-  if (img && !img.complete) {
-    await Promise.race([
-      new Promise((resolve) => {
-        img.addEventListener('load', resolve, { once: true });
-        img.addEventListener('error', resolve, { once: true });
-      }),
-      new Promise((resolve) => setTimeout(resolve, 3000)),
-    ]);
-  }
-  window.print();
-};
+const printArticle = () => printWhenReady('.news-photo img');
 
 export default function App() {
   const [articles, setArticles] = useState([]);
@@ -194,6 +183,9 @@ export default function App() {
 
   // 현재 보고 있는 기사의 인덱스 (1면, 2면)
   const [currentArticleIndex, setCurrentArticleIndex] = useState(0);
+
+  // 문해력 학습지를 연 기사 ("날짜|학년|면"). 다른 기사로 바뀌면 값이 맞지 않아 저절로 닫힌다
+  const [worksheetFor, setWorksheetFor] = useState('');
 
   // 국어사전 모달 제어 상태
   const [isDictModalOpen, setIsDictModalOpen] = useState(false);
@@ -473,6 +465,20 @@ export default function App() {
           <p className="text-gray-700 text-sm leading-relaxed">{initError}</p>
         </div>
       </div>
+    );
+  }
+
+  const shownArticle = filteredArticles[Math.min(currentArticleIndex, filteredArticles.length - 1)];
+  const articleKey = `${currentDate}|${selectedGrade}|${currentArticleIndex}`;
+  if (worksheetFor === articleKey && shownArticle?.worksheet) {
+    return (
+      <Worksheet
+        article={shownArticle}
+        date={currentDate}
+        dateLabel={getPrintDateString(currentDate)}
+        pageNo={currentArticleIndex + 1}
+        onClose={() => setWorksheetFor('')}
+      />
     );
   }
 
@@ -767,11 +773,20 @@ export default function App() {
                     {idx + 1}면 기사
                   </button>
                 ))}
+                {/* 학습지는 2026-12-30 발행분부터 있다. 없는 날에는 버튼을 숨긴다 */}
+                {shownArticle?.worksheet && (
+                  <button
+                    onClick={() => setWorksheetFor(articleKey)}
+                    className="ml-auto mb-1 px-3 py-1.5 text-sm font-bold rounded border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+                  >
+                    📝 문해력 학습지
+                  </button>
+                )}
               </div>
 
               {/* 단일 기사 렌더링 영역 */}
               {(() => {
-                const article = filteredArticles[Math.min(currentArticleIndex, filteredArticles.length - 1)];
+                const article = shownArticle;
                 if (!article) {
                   return <div className="text-center py-20 text-gray-500 font-sans hide-on-print">기사를 표시할 수 없습니다. 페이지를 새로고침해 보세요.</div>;
                 }

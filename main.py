@@ -5,6 +5,8 @@ import html
 import io
 import csv
 import json
+import random
+import itertools
 import time
 import datetime
 import pytz
@@ -24,9 +26,10 @@ from google.genai import types
 # ==========================================
 # 💡 무료 범위 보장 장치 (신문 발행은 Gemini 무료 등급 안에서만 동작):
 #  - 실행당 Gemini 호출 횟수 상한(MAX_GEMINI_CALLS). 보통은 기사 선정(1) + 재작성(2개 × 학년 2개)
-#    + 짧은 기사 보강(최대 4)으로 10회 안팎이고, 503 재시도·예비 기사까지 전부 이 횟수에 포함된다.
+#    + 짧은 기사 보강(최대 4)으로 10회 안팎이고, 학습지(기사마다 문제 내기 + 다시 풀기 + 검토)가
+#    12~16회 더해진다. 503 재시도·예비 기사까지 전부 이 횟수에 포함된다.
 #    상한에 닿으면 그때까지 완성한 기사를 발행하고, 부족분은 다음 실행이 채운다.
-#  - 오늘 신문이 학년마다 2개씩 다 있으면 Gemini를 한 번도 부르지 않고 종료한다
+#  - 오늘 신문이 학년마다 2개씩 다 있고 학습지도 다 있으면 Gemini를 한 번도 부르지 않고 종료한다
 #    (워크플로우의 '확인 실행'이 공짜로 동작하는 이유).
 #  - 원문 본문 수집은 일반 HTTP라 API 비용이 없고, 프롬프트에 넣는
 #    본문 길이를 잘라 입력 토큰 증가도 제한한다.
@@ -1567,6 +1570,384 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
     return None
 
 # ==========================================
+# 4-1. 문해력 학습지 (기사마다 문제 한 장)
+# ==========================================
+# 💡 만드는 방법 (2026-12-30):
+#  - 원문이 아니라 '발행한 어린이 기사'만 보고 문제를 낸다. 학생이 읽는 글이 그것이기 때문이다.
+#  - 문항을 넉넉히 받아 코드로 거르고(기사에 있는 낱말인지, 근거 문장이 실제로 있는지 등),
+#    정답을 뺀 문제를 AI에게 다시 풀게 해 답이 어긋나거나 답이 둘일 수 있는 문항을 뺀다.
+#    끝으로 간추린 글·모범 답안·뜻풀이가 맞는지 한 번 더 검토한다.
+#  - 기사를 먼저 발행한 뒤에 만들어 덧붙인다. 학습지를 못 만들어도 신문은 그대로 나가고,
+#    다음 확인 실행이 빠진 학습지만 채운다.
+WORKSHEET_MAX_ATTEMPTS = 3
+WORKSHEET_SPECS = {
+    "3-4": {
+        "words": 4, "ox": 3, "choice": 1, "blanks": 3,
+        "level": "3~4학년이 혼자 읽고 풀 수 있게 짧고 쉬운 말로 쓴다. 문제 문장은 45자, 보기는 25자를 넘기지 않는다.",
+        "choice_kinds": "기사에 나온 사실이나 까닭을 묻는 문제",
+    },
+    "5-6": {
+        "words": 5, "ox": 4, "choice": 2, "blanks": 4,
+        "level": "5~6학년 수준으로 쓴다. 문제 문장은 60자, 보기는 35자를 넘기지 않는다.",
+        "choice_kinds": "첫 문제는 글의 중심 내용을 묻고, 나머지는 까닭이나 결과를 묻는 문제",
+    },
+}
+_BLANK_RE = re.compile(r"\[\[(.+?)\]\]")
+# 나란히 놓인 두 빈칸은 서로 바꿔 넣어도 말이 되어 정답이 하나로 정해지지 않는다
+_PARALLEL_GAP_RE = re.compile(r"\s*(?:[,·ㆍ/]|과|와|및|이나|나|또는|하고|이랑|랑|그리고|\s)*\s*")
+
+# 글 전체를 묻는 문제 (근거가 한 문단으로 정해지지 않고, 한 학습지에 하나면 충분하다)
+_MAIN_IDEA_RE = re.compile(r"중심|핵심 내용|주된 내용|주제|무엇에 대한 (?:글|기사)")
+
+def _loose(text):
+    """따옴표·문장부호·띄어쓰기 차이를 무시하고 비교하기 위한 글자만 남긴 문자열."""
+    return re.sub(r"[\W_]+", "", str(text or ""))
+
+def _find_paragraph(evidence, paragraphs):
+    """근거 문장이 들어 있는 문단 번호(1부터). 없으면 0.
+    떨어져 있는 문장 여러 개를 이어 옮긴 경우에는 본문에서 처음 찾은 문장의 문단으로 본다."""
+    text = str(evidence or "")
+    for piece in [text] + re.split(r"(?<=[.!?])\s+", text):
+        needle = _loose(piece)
+        if len(needle) < 8:
+            continue
+        for i, p in enumerate(paragraphs, 1):
+            if needle in _loose(p):
+                return i
+    return 0
+
+def _worksheet_prompt(article, paragraphs, spec, grade_text):
+    body = "\n".join(f"    ({i}문단) {p}" for i, p in enumerate(paragraphs, 1))
+    return f"""
+    너는 {grade_text} 국어 수업을 맡은 문해력 지도 교사야. 아래 어린이 신문 기사를 읽은 학생이 풀 학습지 문제를 만들어 줘.
+
+    [기사]
+    제목: {article['title']}
+    한 줄 요약: {article['lede']}
+{body}
+
+    [공통 규칙]
+    - 정답은 반드시 위 기사 본문만 읽고 알 수 있어야 한다. 기사에 없는 지식이 필요하거나 기사에 없는 사실·숫자를 담은 문제는 금지.
+    - 정답은 하나로 분명해야 한다. 읽는 사람에 따라 답이 갈리는 문제는 금지.
+    - {spec['level']}
+    - evidence에는 정답의 근거가 되는 본문 문장을 처음부터 끝까지 한 글자도 바꾸지 말고 그대로 옮긴다. (제목·한 줄 요약에서 옮기지 말 것)
+
+    [문항별 규칙]
+    1. words ({spec['words'] + 2}개): 뜻을 알아 두면 좋은 낱말. 본문에 적힌 모양 그대로의 명사로, 띄어쓰기 없는 한글 2~8자여야 한다. 사람·기관·장소 이름은 금지. meaning은 표준국어대사전의 뜻 가운데 이 기사에서 쓰인 뜻을 골라 정확하고 쉽게 풀어 쓰고(10~45자, 명사로 끝맺기), 그 낱말 자체를 넣지 않는다. 뜻을 정확히 모르는 낱말은 고르지 않는다.
+    2. ox ({spec['ox'] + 2}개): 기사 내용과 맞으면 "O", 틀리면 "X"인 평서문('~다.'). O와 X를 비슷한 수로 섞는다. X 문장은 기사의 사실 하나(누가·언제·무엇을·까닭·결과)를 분명히 다르게 바꾼 것이어야 하며, 기사에 안 나온 내용을 X로 내지 않는다. '모두·절대·만'처럼 눈치로 맞힐 수 있는 말은 쓰지 않는다. fix에는 X 문장을 바르게 고친 문장을 쓰고, O이면 빈 문자열로 둔다.
+    3. choice ({spec['choice'] + 1}개): {spec['choice_kinds']}. question은 '~은 무엇인가요?'처럼 알맞은 것을 고르게 묻는다('알맞지 않은 것', '볼 수 없는 것'처럼 아닌 것을 고르는 문제 금지). 문제마다 서로 다른 내용을 묻는다. answer는 정답 보기, wrong은 기사 내용과 분명히 어긋나는 오답 보기 3개. 네 보기는 길이와 말투를 비슷하게 맞춘다. why에는 정답인 까닭을 한 문장으로 쓴다.
+    4. summary: 기사 전체를 2~3문장으로 간추린 글. 먼저 누가 무엇을 왜 했는지 빠진 말 없이 드러나는 자연스러운 글을 쓴 다음('이 기사는 ~'처럼 기사를 소개하는 문장은 쓰지 말 것), 그 안에서 서로 다른 핵심 명사 {spec['blanks'] + 3}개를 골라 [[낱말]]처럼 겹대괄호로 감싼다(이 중 {spec['blanks']}개가 빈칸이 된다). 낱말은 기사에 적힌 모양 그대로 조사를 빼고 감싸며(두 낱말을 붙여 새 낱말을 만들지 말 것), 글에 한 번만 나오는 말을 고른다. 'A와 B'처럼 나란히 놓여 서로 바꿔 넣어도 되는 두 낱말은 하나만 고른다.
+    5. short: 기사 내용을 바탕으로 까닭(왜)이나 방법·과정(어떻게)을 묻는 서술형 1개. 수·날짜·이름처럼 한 낱말로 답할 수 있는 것은 묻지 않는다. question은 choice와 다른 내용을 묻는다. sample은 기사에 근거한 모범 답안 1~2문장('~습니다' 또는 '~때문입니다').
+    6. think_sample: 다음 질문에 {grade_text} 학생이 쓸 만한 예시 답안 2문장. 질문: "{article.get('think') or '이 기사를 읽고 어떤 생각이 들었나요?'}"
+
+    [출력 JSON 형식] (이 JSON만 출력)
+    {{
+        "words": [{{"word": "낱말", "meaning": "뜻"}}],
+        "ox": [{{"question": "문장", "answer": "O", "fix": "", "evidence": "본문 문장"}}],
+        "choice": [{{"question": "질문", "answer": "정답 보기", "wrong": ["오답1", "오답2", "오답3"], "why": "까닭", "evidence": "본문 문장"}}],
+        "summary": "간추린 글 [[낱말]] ...",
+        "short": {{"question": "질문", "sample": "모범 답안", "evidence": "본문 문장"}},
+        "think_sample": "예시 답안"
+    }}
+    """
+
+def _ws_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+def _ws_items(data, key):
+    items = data.get(key)
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+def _with_blanks(text, chosen):
+    """빈칸 표시 가운데 chosen번째(0부터)만 남기고 나머지는 보통 글자로 되돌린다."""
+    counter = itertools.count()
+    return _BLANK_RE.sub(lambda m: m.group() if next(counter) in chosen else m.group(1), text)
+
+def _fit_summary(text, article_text, spec):
+    """넉넉히 받은 빈칸 후보에서 규칙에 맞는 조합을 골라 (간추린 글, 문제점 목록)을 돌려준다."""
+    total = len(_BLANK_RE.findall(text))
+    if spec["blanks"] < total <= spec["blanks"] + 4:
+        for chosen in itertools.combinations(range(total), spec["blanks"]):
+            fitted = _with_blanks(text, chosen)
+            if not _check_summary(fitted, article_text, spec):
+                return fitted, []
+    return text, _check_summary(text, article_text, spec)
+
+def _check_summary(text, article_text, spec):
+    """간추린 글의 문제점 목록 (빈 목록이면 통과)."""
+    problems = []
+    answers = [a.strip() for a in _BLANK_RE.findall(text)]
+    visible = _loose(_BLANK_RE.sub(" ", text))
+    if len(answers) != spec["blanks"]:
+        problems.append(f"summary의 빈칸이 {len(answers)}개입니다({spec['blanks']}개여야 함)")
+    if not 50 <= len(text) <= 330:
+        problems.append("summary는 2~3문장이어야 합니다")
+    for a in answers:
+        if not re.fullmatch(r"[가-힣A-Za-z0-9]{2,10}", a) or a not in article_text:
+            problems.append(f"summary 빈칸 '{a}'은(는) 기사에 그대로 있는 띄어쓰기 없는 낱말이 아닙니다")
+        if _loose(a) in visible:
+            problems.append(f"summary 빈칸 '{a}'이(가) 간추린 글의 다른 자리에 또 나와 답이 드러납니다")
+    if any(a != b and a in b for a in answers for b in answers) or len(set(answers)) != len(answers):
+        problems.append("summary 빈칸 낱말끼리 서로 겹칩니다")
+    gaps = _BLANK_RE.sub("\0", text).split("\0")[1:-1]
+    if any(_PARALLEL_GAP_RE.fullmatch(g) for g in gaps):
+        problems.append("summary에서 나란히 놓여 서로 바꿔 넣을 수 있는 두 낱말이 함께 빈칸입니다")
+    extra = _numbers_in(text) - _numbers_in(article_text)
+    if extra:
+        problems.append(f"summary에 기사에 없는 숫자가 있습니다: {', '.join(sorted(extra))}")
+    return problems
+
+def _clean_worksheet(data, article, paragraphs, spec):
+    """규칙에 맞는 문항만 남긴다. (남은 문항, 문제점 목록)을 돌려준다. 못 쓰는 summary·short는 None."""
+    body_text = " ".join(paragraphs)
+    article_text = " ".join([str(article["title"]), str(article["lede"]), body_text])
+    numbers = _numbers_in(article_text)
+    problems = []
+
+    summary, summary_problems = _fit_summary(_ws_text(data.get("summary")), article_text, spec)
+    problems += summary_problems
+
+    words = []
+    for w in _ws_items(data, "words"):
+        word, meaning = _ws_text(w.get("word")), _ws_text(w.get("meaning")).rstrip(".")
+        if (re.fullmatch(r"[가-힣]{2,8}", word) and word in body_text and 6 <= len(meaning) <= 70
+                and word not in meaning):
+            words.append({"word": word, "meaning": meaning})
+
+    ox = []
+    for q in _ws_items(data, "ox"):
+        question, answer = _ws_text(q.get("question")), _ws_text(q.get("answer")).upper()
+        fix = _ws_text(q.get("fix")) if answer == "X" else ""
+        para = _find_paragraph(q.get("evidence"), paragraphs)
+        if question and para and (answer == "O" or (answer == "X" and fix and _loose(fix) != _loose(question))):
+            if _numbers_in(fix or question) <= numbers:  # O 문장과 고친 문장에는 기사 속 숫자만
+                ox.append({"question": question, "answer": answer, "fix": fix, "para": para})
+
+    choice = []
+    for q in _ws_items(data, "choice"):
+        question, answer = _ws_text(q.get("question")), _ws_text(q.get("answer"))
+        wrong = [_ws_text(x) for x in q["wrong"]] if isinstance(q.get("wrong"), list) else []
+        options = [answer] + wrong[:3]
+        para = _find_paragraph(q.get("evidence"), paragraphs)
+        # 중심 내용을 묻는 문제는 근거가 글 전체이므로 문단이 정해지지 않아도 된다
+        if (question and (para or _MAIN_IDEA_RE.search(question)) and len(options) == 4 and all(options)
+                and len({_loose(o) for o in options}) == 4 and _numbers_in(answer) <= numbers
+                and not re.search(r"않은|않는|아닌|없는|틀린|잘못", question)):
+            random.shuffle(options)
+            choice.append({"question": question, "options": options, "answer": options.index(answer) + 1,
+                           "why": _ws_text(q.get("why")), "para": 0 if _MAIN_IDEA_RE.search(question) else para})
+
+    short = data.get("short") if isinstance(data.get("short"), dict) else {}
+    short = {"question": _ws_text(short.get("question")), "sample": _ws_text(short.get("sample")),
+             "para": _find_paragraph(short.get("evidence"), paragraphs)}
+    if not (short["question"] and short["sample"] and short["para"]):
+        problems.append("short의 질문·모범 답안이 비었거나 evidence가 본문 문장 그대로가 아닙니다")
+        short = None
+    elif len(short["sample"]) < 20 or re.search(r"몇\s|언제|누구|누가|어디", short["question"]):
+        problems.append("short는 한 낱말로 답할 수 없는, 까닭이나 방법을 설명하게 하는 질문이어야 합니다")
+        short = None
+    elif not _numbers_in(short["sample"]) <= numbers:
+        problems.append("short의 모범 답안에 기사에 없는 숫자가 있습니다")
+        short = None
+
+    return {"words": words, "ox": ox, "choice": choice, "summary": None if summary_problems else summary,
+            "short": short, "thinkSample": _ws_text(data.get("think_sample"))}, problems
+
+def _merge_worksheet(kept, new):
+    """앞 시도에서 통과한 문항에 이번 시도의 문항을 보탠다 (한 부분 때문에 전부 버리지 않도록)."""
+    merged = {k: kept.get(k) or new[k] for k in ("summary", "short", "thinkSample")}
+    for key, name in (("words", "word"), ("ox", "question"), ("choice", "question")):
+        merged[key] = list(kept.get(key) or [])
+        seen = {_loose(q[name]) for q in merged[key]}
+        merged[key] += [q for q in new[key] if _loose(q[name]) not in seen]
+    # 같은 것을 두 번 묻지 않게 한다 (거의 같은 OX 문장은 하나만, 중심 내용 문제는 하나만, 정답이 같은 문제도 하나만)
+    ox = []
+    for q in merged["ox"]:
+        if not any(_titles_similar(q["question"], o["question"]) for o in ox):
+            ox.append(q)
+    merged["ox"] = ox
+    choice, seen = [], set()
+    for q in sorted(merged["choice"], key=lambda q: not _MAIN_IDEA_RE.search(q["question"])):
+        marks = {_loose(q["options"][q["answer"] - 1])} | ({"중심"} if _MAIN_IDEA_RE.search(q["question"]) else set())
+        if not marks & seen:
+            choice.append(q)
+            seen |= marks
+    merged["choice"] = choice
+    # 빈칸 답과 겹치거나 서로 겹치는 낱말은 뺀다 (다른 문제에서 답이 드러나므로)
+    used = [a.strip() for a in _BLANK_RE.findall(merged["summary"] or "")]
+    words = []
+    for w in merged["words"]:
+        if not any(w["word"] in o or o in w["word"] for o in used):
+            words.append(w)
+            used.append(w["word"])
+    merged["words"] = words
+    return merged
+
+def _pick_ox(items, count):
+    """O와 X가 모두 들어가도록 무작위로 count개를 고른다 (AI는 늘 O-X-O 순으로 내므로 순서도 섞는다).
+    안 되면 빈 목록."""
+    combos = [c for c in itertools.combinations(items, count) if len({q["answer"] for q in c}) == 2]
+    return random.sample(random.choice(combos), count) if combos else []
+
+def _shortage(sheet, spec):
+    """남은 문항이 모자란 부분의 설명 목록."""
+    out = []
+    if len(sheet["words"]) < spec["words"] - 1:
+        out.append("words에서 규칙(본문에 그대로 있는 한글 명사, 뜻풀이에 낱말 넣지 않기, summary 빈칸과 겹치지 않기)에 맞는 낱말이 모자랍니다")
+    if not _pick_ox(sheet["ox"], spec["ox"]):
+        out.append("ox에서 근거와 정답이 분명한 문장이 모자랍니다(evidence는 본문 문장 그대로, O와 X 섞기)")
+    if len(sheet["choice"]) < spec["choice"]:
+        out.append("choice에서 근거가 있고 정답이 하나뿐인 문제가 모자랍니다(오답은 기사와 분명히 어긋나야 함)")
+    return out
+
+def _ask_worksheet_json(prompt):
+    """Gemini에 물어 JSON 객체 하나를 받는다."""
+    response = call_gemini(prompt, config=types.GenerateContentConfig(
+        response_mime_type="application/json", max_output_tokens=8192))
+    data = _parse_json(response.text)
+    if isinstance(data, list) and len(data) == 1:  # 가끔 객체를 배열로 한 겹 싸서 준다
+        data = data[0]
+    if not isinstance(data, dict):
+        raise ValueError(f"응답이 JSON 객체가 아님: {str(data)[:120]}")
+    return data
+
+def _solve_worksheet(sheet, article, paragraphs):
+    """정답을 뺀 문제를 AI에게 다시 풀게 해, 답이 어긋나는 문항을 sheet에서 뺀다. 문제점 목록을 돌려준다."""
+    bank = sorted(w["word"] for w in sheet["words"])
+    blanks = [a.strip() for a in _BLANK_RE.findall(sheet["summary"])]
+    counter = itertools.count(1)
+    holed = _BLANK_RE.sub(lambda _m: f"( {next(counter)}번 빈칸 )", sheet["summary"])
+    lines = ["[낱말] 뜻에 맞는 낱말을 보기에서 하나씩 고르기. 보기: " + ", ".join(bank)]
+    lines += [f"{i}. {w['meaning']}" for i, w in enumerate(sheet["words"], 1)]
+    lines += ["", "[OX] 기사 내용과 맞으면 O, 틀리면 X, 기사만으로 알 수 없으면 ?"]
+    lines += [f"{i}. {q['question']}" for i, q in enumerate(sheet["ox"], 1)]
+    lines += ["", "[객관식]"]
+    for i, q in enumerate(sheet["choice"], 1):
+        lines.append(f"{i}. {q['question']} " + " / ".join(f"({n}) {o}" for n, o in enumerate(q["options"], 1)))
+    lines += ["", "[빈칸] 보기의 낱말을 한 번씩 써서 채우기. 보기: " + ", ".join(sorted(blanks)), holed]
+    prompt = (
+        "아래 기사만 읽고 문제를 풀어 줘. 기사에 적힌 내용만 근거로 삼고, 문제의 정답이 분명한지도 엄격하게 살펴봐.\n\n"
+        f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) + "\n\n" + "\n".join(lines) +
+        "\n\n[출력 JSON 형식] (이 JSON만 출력. 배열의 순서와 개수는 문제 번호와 같게)\n"
+        '{"words": ["1번 낱말"], "ox": ["O"], '
+        '"choice": [{"pick": 1, "also": [정답이라고 볼 수도 있는 다른 보기 번호. 없으면 빈 배열]}], '
+        '"blanks": ["1번 빈칸 낱말"]}')
+    solved = _ask_worksheet_json(prompt)
+
+    def answers(key):
+        value = solved.get(key)
+        return value if isinstance(value, list) else []
+
+    def keep(key, matches):
+        got = answers(key)
+        kept = [q for i, q in enumerate(sheet[key]) if i < len(got) and matches(q, got[i])]
+        for q in sheet[key]:
+            if q not in kept:
+                print(f"  🧪 다시 풀었더니 답이 어긋나 뺍니다 ({key}): {q.get('question') or q.get('word')}")
+        sheet[key] = kept
+
+    keep("words", lambda q, a: _loose(a) == q["word"])
+    keep("ox", lambda q, a: str(a).strip().upper() == q["answer"])
+    keep("choice", lambda q, a: isinstance(a, dict) and str(a.get("pick")) == str(q["answer"])
+         and not [x for x in (a.get("also") or []) if str(x) != str(q["answer"])])
+    if [_loose(x) for x in answers("blanks")] != [_loose(b) for b in blanks]:
+        sheet["summary"] = None
+        return [f"summary의 빈칸을 다시 풀어 보니 답이 달랐습니다(정답 {blanks}, 풀이 {answers('blanks')}). "
+                "빈칸마다 들어갈 말이 하나로 정해지게 하세요"]
+    return []
+
+def _review_worksheet(sheet, article, paragraphs):
+    """간추린 글·모범 답안·뜻풀이가 맞는지 살펴 틀린 것을 sheet에서 뺀다. 문제점 목록을 돌려준다.
+    정답이 드러나는 내용이라 _solve_worksheet와 한 번에 묻지 않는다."""
+    prompt = (
+        "너는 초등 국어 학습지를 검수하는 교사야. 아래 기사로 만든 자료에 분명히 틀린 곳이 있는지 살펴봐. "
+        "더 좋은 표현을 권하는 것이 아니라, 틀린 것만 지적해.\n\n"
+        f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) +
+        "\n\n[간추린 글]\n" + _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"]) +
+        f"\n\n[서술형]\n질문: {sheet['short']['question']}\n모범 답안: {sheet['short']['sample']}"
+        "\n\n[낱말 뜻풀이]\n" + "\n".join(f"{i}. {w['word']}: {w['meaning']}" for i, w in enumerate(sheet["words"], 1)) +
+        "\n\n[출력 JSON 형식] (이 JSON만 출력)\n"
+        '{"summaryError": "기사와 어긋나거나 빠진 말이 있어 뜻이 통하지 않는 점. 없으면 빈 문자열", '
+        '"shortError": "기사와 어긋나거나 질문에 맞지 않는 점. 없으면 빈 문자열", '
+        '"wrongMeanings": [국어사전의 뜻과 다르거나 이 기사에서 쓰인 뜻이 아닌 뜻풀이의 번호. 없으면 빈 배열]}')
+    review = _ask_worksheet_json(prompt)
+    problems = []
+    for key, name in (("summary", "summaryError"), ("short", "shortError")):
+        error = _ws_text(review.get(name))
+        if error:
+            problems.append(f"{key}: {error[:200]}")
+            sheet[key] = None
+    wrong = review.get("wrongMeanings")
+    wrong = {str(x) for x in wrong} if isinstance(wrong, list) else set()
+    for i, w in enumerate(list(sheet["words"]), 1):
+        if str(i) in wrong:
+            print(f"  🧪 뜻풀이가 정확하지 않아 뺍니다: {w['word']} — {w['meaning']}")
+            sheet["words"].remove(w)
+    return problems
+
+def make_worksheet(article):
+    """발행한 기사 하나로 학습지 문제를 만든다. 쓸 만한 결과를 얻지 못하면 None."""
+    grade_value = article.get("grade")
+    spec = WORKSHEET_SPECS.get(grade_value, WORKSHEET_SPECS["3-4"])
+    grade_text = next((g["text"] for g in GRADES if g["value"] == grade_value), GRADES[0]["text"])
+    paragraphs = [b["p"].strip() for b in article.get("body") or [] if _is_valid_paragraph(b)]
+    prompt = _worksheet_prompt(article, paragraphs, spec, grade_text)
+    feedback = ""
+    kept = {}  # 지금까지의 시도에서 통과한 문항
+    for attempt in range(1, WORKSHEET_MAX_ATTEMPTS + 1):
+        try:
+            data = _ask_worksheet_json(prompt + feedback)
+            fresh, problems = _clean_worksheet(data, article, paragraphs, spec)
+            sheet = kept = _merge_worksheet(kept, fresh)
+            if sheet["summary"] and sheet["short"]:
+                problems = _shortage(sheet, spec)  # 이번 시도의 흠은 앞 시도의 것으로 메워졌다
+            else:
+                problems += _shortage(sheet, spec)
+            if not problems:
+                problems = _solve_worksheet(sheet, article, paragraphs) + _shortage(sheet, spec)
+            if not problems:
+                problems = _review_worksheet(sheet, article, paragraphs) + _shortage(sheet, spec)
+        except QuotaExceededError:
+            raise
+        except Exception as e:
+            print(f"  ⚠️ 학습지 응답 오류 (시도 {attempt}): {type(e).__name__}: {str(e)[:150]}")
+            feedback = "\n\n[다시 쓸 때 고칠 점]\n- 지정된 JSON 형식 그대로만 답하세요."
+            continue
+        if not problems:
+            sheet["words"] = sheet["words"][:spec["words"]]
+            sheet["ox"] = _pick_ox(sheet["ox"], spec["ox"])
+            sheet["choice"] = sheet["choice"][:spec["choice"]]
+            sheet["think"] = _ws_text(article.get("think"))
+            # 보기 상자의 낱말 순서 (정답 순서가 드러나지 않게 가나다순)
+            sheet["wordBank"] = sorted(w["word"] for w in sheet["words"])
+            sheet["blankBank"] = sorted(a.strip() for a in _BLANK_RE.findall(sheet["summary"]))
+            return sheet
+        print(f"  ⚠️ 학습지 검증 탈락 (시도 {attempt}): {'; '.join(problems)}")
+        feedback = "\n\n[다시 쓸 때 고칠 점]\n" + "\n".join(f"- {p}" for p in problems)
+    return None
+
+def add_worksheets(date_str, articles):
+    """학습지가 없는 기사에 학습지를 만들어 저장한다.
+    기사는 이미 발행된 뒤이므로 여기서 생긴 오류는 신문 발행을 실패로 만들지 않는다."""
+    for art in articles:
+        if art.get("worksheet"):
+            continue
+        print(f"\n📝 학습지 만드는 중 ({art.get('grade')}): {str(art.get('title'))[:30]}...")
+        try:
+            sheet = make_worksheet(art)
+            if sheet:
+                art["worksheet"] = sheet
+                db.collection('daily_briefings').document(date_str).update({"articles": articles})
+        except QuotaExceededError as e:
+            print(f"  ⛔ 무료 쿼터 보호로 학습지 만들기를 멈춥니다: {e}")
+            break
+        except Exception as e:
+            print(f"  ⚠️ 학습지를 저장하지 못했습니다: {type(e).__name__}: {str(e)[:150]}")
+    lack = sum(1 for a in articles if not a.get("worksheet"))
+    if lack:
+        print(f"::warning::{date_str} 신문에 학습지가 없는 기사가 {lack}개 있습니다 — 다음 실행에서 채웁니다.")
+
+# ==========================================
 # 5. 메인 실행 파트
 # ==========================================
 # 기사 누락 방지 (2026-12-23):
@@ -1617,7 +1998,11 @@ def main():
     if not force:
         missing = _missing_by_grade(published)
         if not missing:
-            print(f"✅ {today_str} 신문이 이미 발행돼 있어 건너뜁니다. (기사 생성 호출 0회)")
+            if all(a.get("worksheet") for a in published):
+                print(f"✅ {today_str} 신문이 이미 발행돼 있어 건너뜁니다. (기사 생성 호출 0회)")
+            else:
+                print(f"📝 {today_str} 신문은 다 있고 학습지가 빠져 있어 채웁니다.")
+                add_worksheets(today_str, published)
             return
         if published:
             print(f"🧩 {today_str} 신문에 모자란 기사가 있어 채웁니다: {missing}")
@@ -1633,6 +2018,8 @@ def main():
         sys.exit(1)
     if len(articles) > (0 if force else len(published)):
         publish(today_str, articles)
+    # 학습지는 기사를 발행한 뒤에 만든다 (실패해도 기사는 이미 나가 있다)
+    add_worksheets(today_str, articles)
     print(f"📊 이번 실행 Gemini 호출 횟수: {_gemini_call_count}회 (상한 {MAX_GEMINI_CALLS}회)")
 
     missing = _missing_by_grade(articles)
