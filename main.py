@@ -1754,6 +1754,10 @@ def _clean_worksheet(data, article, paragraphs, spec):
     return {"words": words, "ox": ox, "choice": choice, "summary": None if summary_problems else summary,
             "short": short, "thinkSample": _ws_text(data.get("think_sample"))}, problems
 
+def _choice_text(q):
+    """객관식 질문과 정답을 이은 글 (다른 문제와 겹치는지 견줄 때 쓴다)."""
+    return f"{q['question']} {q['options'][q['answer'] - 1]}"
+
 def _merge_worksheet(kept, new):
     """앞 시도에서 통과한 문항에 이번 시도의 문항을 보탠다 (한 부분 때문에 전부 버리지 않도록)."""
     merged = {k: kept.get(k) or new[k] for k in ("summary", "short", "thinkSample")}
@@ -1770,7 +1774,10 @@ def _merge_worksheet(kept, new):
     choice, seen = [], set()
     for q in sorted(merged["choice"], key=lambda q: not _MAIN_IDEA_RE.search(q["question"])):
         marks = {_loose(q["options"][q["answer"] - 1])} | ({"중심"} if _MAIN_IDEA_RE.search(q["question"]) else set())
-        if not marks & seen:
+        text = _choice_text(q)
+        # 말만 바꾼 같은 문제는 0.5를 넘고, 서로 다른 문제는 0.46 이하였다 (2026-12-30 실측)
+        same = any(max(_overlap(text, [_choice_text(o)]), _overlap(_choice_text(o), [text])) > 0.52 for o in choice)
+        if not marks & seen and not same:
             choice.append(q)
             seen |= marks
     merged["choice"] = choice
@@ -1931,7 +1938,7 @@ def make_worksheet(article):
             sheet["choice"] = sorted(sheet["choice"], key=lambda q: (
                 not _MAIN_IDEA_RE.search(q["question"]),
                 _overlap(q["options"][q["answer"] - 1], [short_text])))[:spec["choice"]]
-            asked = [short_text] + [f"{q['question']} {q['options'][q['answer'] - 1]}" for q in sheet["choice"]]
+            asked = [short_text] + [_choice_text(q) for q in sheet["choice"]]
             sheet["ox"] = _pick_ox(sheet["ox"], spec["ox"], asked)
             sheet["think"] = _ws_text(article.get("think"))
             # 보기 상자의 낱말 순서 (정답 순서가 드러나지 않게 가나다순)
