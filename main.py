@@ -894,12 +894,14 @@ def match_standards(article, standards, theme_name):
         "- 성취기준이 '무엇을' 배우게 하는지 core에 먼저 적고, 그 '무엇'이 기사의 중심 내용과 같은지 본다. 기사에 한 번 스치는 내용이면 맞지 않는다.\n"
         "- 조사하기·체험하기·만들기·토의하기·태도 기르기처럼 활동이 중심인 성취기준은 기사를 읽는 것만으로 이루어지지 않으므로, "
         "그 활동이 다루는 내용을 기사가 자세히 설명할 때만 고른다.\n"
+        "- 성취기준에 배울 것이 둘 이상이면('~을 파악하고, ~을 해결한다') parts에 하나씩 나누어 적고, 하나하나를 기사가 직접 설명하는지 "
+        "본다. 하나라도 설명하지 않으면 direct는 false다.\n"
         "- 맞는 것이 없는 기사가 많다. 없으면 빈 배열로 답한다. 억지로 고르지 않는다. 많아도 2개까지만 고른다.\n\n"
         f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) + f"\n\n[성취기준 후보]\n{listing}\n\n"
         '[출력 JSON 형식] (이 JSON만 출력)\n'
-        '{"matches": [{"code": "코드", "core": "성취기준의 핵심 내용", "sentence": "기사 문장", "direct": true}]}')
+        '{"matches": [{"code": "코드", "core": "성취기준의 핵심 내용", "parts": [{"learn": "배울 것", "explained": "설명하는 기사 문장. 없으면 빈 문자열"}], "sentence": "기사 문장", "direct": true}]}')
     try:
-        found = _ask_json(prompt, role="judge").get("matches")
+        found = _ask_json(prompt, "judge", "matches").get("matches")
     except Exception as e:  # 성취기준은 없어도 되는 정보라 기사 발행을 막지 않는다
         print(f"  ℹ️ 성취기준 판정을 건너뜁니다: {type(e).__name__}: {str(e)[:120]}")
         return []
@@ -908,6 +910,10 @@ def match_standards(article, standards, theme_name):
     for item in found if isinstance(found, list) else []:
         if not isinstance(item, dict) or item.get("direct") is not True:
             continue
+        parts = item.get("parts")
+        if not isinstance(parts, list) or not parts or not all(
+                isinstance(x, dict) and _find_paragraph(x.get("explained"), paragraphs) for x in parts):
+            continue  # 배울 것 가운데 기사가 설명하지 않는 것이 있다
         code = _standard_code(item.get("code"))
         if code in by_code and _find_paragraph(item.get("sentence"), paragraphs):
             out.append({"code": code, "gloss": by_code.pop(code)["text"]})
@@ -1600,15 +1606,18 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
 #  제목·한 줄 요약이 남거나 너무 짧아지면 그 기사는 싣지 않는다. 대조할 모델이 모두 막혀도 싣지 않는다.
 FACT_FIX_ROUNDS = 2
 
-def _ask_json(prompt, role):
-    """Gemini에 물어 JSON 객체 하나를 받는다. 형식이 깨지면 한 번 더 묻는다."""
+def _ask_json(prompt, role, key=None):
+    """Gemini에 물어 JSON 객체 하나를 받는다. 형식이 깨지면 한 번 더 묻는다.
+    key는 답이 담길 목록의 이름. 가끔 {"checks": [...]}에서 겉을 빼고 목록만 주므로 key로 다시 싸 준다."""
     for last in (False, True):
         response = call_gemini(prompt, role=role, config=types.GenerateContentConfig(
             response_mime_type="application/json", max_output_tokens=16384))
         try:
             data = _parse_json(response.text or "")
-            if isinstance(data, list) and len(data) == 1:  # 가끔 객체를 배열로 한 겹 싸서 준다
-                data = data[0]
+            if isinstance(data, list) and len(data) == 1 and (key is None or (isinstance(data[0], dict) and key in data[0])):
+                data = data[0]  # 가끔 객체를 배열로 한 겹 싸서 준다
+            elif isinstance(data, list) and key:
+                data = {key: data}
             if not isinstance(data, dict):
                 raise ValueError(f"응답이 JSON 객체가 아님: {str(data)[:120]}")
             return data
@@ -1706,7 +1715,10 @@ def _check_pairs(pairs, passes=1):
 def _ask_checks(prompt, role, count):
     """번호가 붙은 판정 목록을 받아 {번호: 판정}으로 돌려준다. 빠뜨린 번호가 있는 답은 '통과'로 보지 않고 다시 묻는다."""
     for _ in range(3):
-        checks = _ask_json(prompt, role).get("checks")
+        try:
+            checks = _ask_json(prompt, role, "checks").get("checks")
+        except ValueError:  # 형식이 깨진 답 하나 때문에 기사 전체를 버리지 않는다
+            continue
         got = {c["no"]: c for c in checks if isinstance(c, dict) and isinstance(c.get("no"), int)} if isinstance(checks, list) else {}
         if all(n in got for n in range(1, count + 1)):
             return {n: got[n] for n in range(1, count + 1)}
@@ -1788,7 +1800,7 @@ def _fix_facts(lines, problems, source, spec):
 
 [출력 JSON 형식] (이 JSON만 출력. 지적된 번호만 모두 넣을 것. text에는 번호나 '(1문단)' 같은 표시를 넣지 말 것)
 {{"fixes": [{{"no": 1, "text": "고친 글", "src": [3]}}]}}"""
-    fixes = _ask_json(prompt, role="fix").get("fixes")
+    fixes = _ask_json(prompt, "fix", "fixes").get("fixes")
     out = {}
     for f in fixes if isinstance(fixes, list) else []:
         if isinstance(f, dict) and f.get("no") in problems:
