@@ -1671,7 +1671,7 @@ def _rule_problems(place, text, src, sentences, source):
     return out
 
 PAIR_BATCH = 4
-_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 원문 제목과 앞뒤 문장이야. 누가·언제·무엇에 관한 이야기인지는 [문맥]에 있어도 근거로 인정해. '(제목)'이 붙은 것은 신문 제목이라 짧게 줄이거나 '우리나라'처럼 당연한 말로 바꾸어도 되고, 없는 일을 만들거나 뜻을 부풀렸을 때만 틀린 것이다.
+_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 원문 제목과 앞뒤 문장이야. 누가·언제·무엇에 관한 이야기인지는 [문맥]에 있어도 근거로 인정해. '(제목)'이 붙은 것은 신문 제목이라 짧게 줄이거나 '우리나라'처럼 당연한 말로 바꾸어도 되고, 없는 일을 만들거나 뜻을 부풀렸을 때만 틀린 것이다. '(간추린 글)'이 붙은 것은 글 전체를 짧게 줄인 것이라, 떨어져 있던 내용을 한 문장으로 이어 쓴 것만으로는 틀린 것이 아니다. 누가 무엇을 했는지, 숫자, 확실한 정도가 바뀌었거나 원문에 없는 까닭·결과를 만들었을 때만 틀린 것이다.
 
 짝마다 이 차례로 적어.
 - parts: 기사 문장을 뜻이 되는 가장 작은 조각들로 나누고, 조각마다 원문의 어느 말이 뒷받침하는지 적는다. 뒷받침하는 말이 없으면 "없음". 원문에 없는 보기나 예('~ 같은')를 덧붙인 것도 "없음"이다. (어려운 낱말 뒤 괄호 속 풀이, '다만'·'또한' 같은 잇는 말은 조각으로 세지 않는다)
@@ -2204,7 +2204,7 @@ def _check_worksheet_pairs(sheet, article, paragraphs):
     items = [("ox", q, base(q["para"]), q["fix"] or q["question"]) for q in sheet["ox"] if q["answer"] == "O" or q["fix"]]
     items += [("choice", q, base(q["para"]), f"'{q['question']}'의 답은 '{q['options'][q['answer'] - 1]}'이다. {q['why']}") for q in sheet["choice"]]
     items.append(("short", None, base(sheet["short"]["para"]), f"'{sheet['short']['question']}'의 답: {sheet['short']['sample']}"))
-    items.append(("summary", None, whole, _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"])))
+    items.append(("summary", None, whole, "(간추린 글) " + _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"])))
     found = _check_pairs([(src, f"제목: {article['title']}", text) for _key, _q, src, text in items])
     problems = []
     for n, text in found.items():
