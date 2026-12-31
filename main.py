@@ -27,7 +27,7 @@ from google.genai import types
 # ==========================================
 # 💡 무료 범위 보장 장치 (신문 발행은 Gemini 무료 등급 안에서만 동작):
 #  - 실행당 Gemini 호출 횟수 상한(MAX_GEMINI_CALLS). 보통은 기사 선정(1) + 기사마다 쓰기·보강(1~2),
-#    사실 대조(짝 대조 3~6 + 전체 대조 1~2)와 고쳐 쓰기(0~2), 성취기준(1), 학습지(3~9)로 80회 안팎이다.
+#    사실 대조(짝 대조 8~14 + 전체 대조 1~2)와 고쳐 쓰기(0~2), 성취기준(1), 학습지(5~12)로 100회 안팎이다.
 #    503 재시도·예비 기사까지 전부 이 횟수에 포함된다.
 #    상한에 닿으면 그때까지 완성한 기사를 발행하고, 부족분은 다음 실행이 채운다.
 #  - 오늘 신문이 학년마다 2개씩 다 있고 학습지도 다 있으면 Gemini를 한 번도 부르지 않고 종료한다
@@ -107,9 +107,10 @@ def call_gemini(contents, config=None, optional=False, role="write"):
                     kind = _classify_gemini_error(e)
                     if kind == "other":
                         raise
-                    if kind == "quota" and "PerDay" not in str(e) and minute_waits < 4:
+                    if kind == "quota" and "PerDay" not in str(e) and minute_waits < (4 if role == "pairs" else 2):
                         minute_waits += 1
-                        time.sleep(20)
+                        delay = re.search(r"retryDelay\W+(\d+)", str(e))
+                        time.sleep(min(45, int(delay.group(1)) + 1) if delay else 20)
                         continue
                     if kind == "unavailable" and time.time() - started < 15 and quick_retries < 2:
                         quick_retries += 1
@@ -119,7 +120,8 @@ def call_gemini(contents, config=None, optional=False, role="write"):
                         _busy_until[model] = time.time() + 180
                     else:
                         _dead_models.add(model)
-                    print(f"  🔀 {model} 사용 불가({kind}, {time.time() - started:.0f}초) → 다음 후보로 ({role})")
+                    limit = "하루 한도" if "PerDay" in str(e) else kind
+                    print(f"  🔀 {model} 사용 불가({limit}, {time.time() - started:.0f}초) → 다음 후보로 ({role})")
                     break
         if not _usable_models(role):
             break
@@ -181,9 +183,11 @@ def init_services():
 LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 ROLE_MODELS = {
     "simple": LITE_MODELS + ["gemini-3-flash-preview"],                        # 기사 고르기, 학습지 다시 풀기
-    "write": ["gemini-3.6-flash", "gemini-3-flash-preview"] + LITE_MODELS,  # 기사·학습지 쓰기, 고치기
+    "write": ["gemini-3.6-flash", "gemini-3-flash-preview"] + LITE_MODELS,        # 기사·학습지 쓰기
     "pairs": ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash"],  # 문장과 근거의 짝 대조
-    "check": ["gemini-3.8-flash", "gemini-helium", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-4-hydrogen"],  # 전체 대조·검수
+    "check": ["gemini-3.8-flash", "gemini-helium", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-4-hydrogen"],  # 전체 대조
+    "review": ["gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview"] + LITE_MODELS,  # 학습지 검수 (짝 대조를 거친 뒤라 lite도 허용)
+    "fix": ["gemini-3-flash-preview", "gemini-3.6-flash"] + LITE_MODELS,       # 지적된 문장 고치기
     "judge": ["gemini-helium", "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-4-hydrogen"],  # 성취기준이 맞는지
 }
 # 생각하는 정도. 적지 않은 모델은 low. 짝 대조는 꼼꼼히 따져야 해서 lite도 high로 한다
@@ -1420,7 +1424,8 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
 
     [작성 규칙]
     1. 팩트 엄수 (가장 중요): 먼저 원문에서 기사에 쓸 문장을 고르고, 그 문장을 쉬운 말로 바꾸어 쓴다. 기사 문장마다 근거로 삼은 원문 문장의 번호를 src에 적는다.
-       - 한 문장은 원문의 한 문장, 많아야 서로 붙어 있는 두세 문장만 근거로 삼는다. 멀리 떨어진 문장의 내용을 한 문장에 묶지 않는다.
+       - 한 문장은 원문의 한두 문장만 근거로 삼는다. 떨어져 있는 문장을 묶을 때는 원문이 직접 잇지 않은 까닭·결과·수단의 관계를 만들지 않는다.
+       - 원문에 없는 보기나 예('~ 같은')를 덧붙이지 않는다. 같은 내용을 두 번 쓰지 않는다. 사람은 처음 나올 때 소속과 함께 쓴다.
        - 반드시 [원문 기사 정보]의 제목이 가리키는 사건만 쓰고, 원문 본문에 제목과 관계없는 다른 소식이 섞여 있으면 무시할 것.
        - 원문에 없는 까닭·결과·평가·전망을 덧붙이지 않는다. '큰 도움이 될 전망이다', '목소리가 커졌다'처럼 그럴듯한 마무리나 배경을 지어내지 않는다.
        - '발표했다, 주장했다, 예상했다, 아직 검증이 필요하다, 추진할 계획이다' 같은 단서를 빼지 않는다. 확인되지 않은 일이나 앞으로의 계획을 이미 이루어진 일처럼 쓰지 않는다.
@@ -1429,7 +1434,7 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
        - 줄여 쓰다가 뜻이 달라질 것 같으면 그 내용은 아예 빼는 것이 낫다.
     2. 문체: 실제 신문 기사와 같은 객관적인 평어체(~다., ~밝혔다, ~전망이다 등) 사용. 대화체나 존댓말 금지.
     3. 분량 및 구조: body는 반드시 {target_count}개의 문단으로 구성하며, 문단의 역할은 순서대로 [{roles_text}] 이다. {sentences_rule}으로 작성할 것. body를 비워두거나 문단 개수를 어기는 것은 절대 금지. 특히, 첫 번째 문단(body[0])은 반드시 '누가, 언제, 어디서, 무엇을, 어떻게, 왜(육하원칙)' 했는지가 명확하게 드러나는 핵심 요약(리드문)으로 작성할 것.
-    4. 낱말 풀이와 질문: vocabularies에는 본문에 적힌 모양 그대로 나오는 어려운 낱말 2~3개만 넣고, 이 기사에서 쓰인 뜻을 정확하게 풀이한다. think는 본문을 읽고 스스로 생각해 볼 열린 질문으로, 본문과 다른 내용이나 정해진 결론을 깔고 묻지 않는다.
+    4. 낱말 풀이와 질문: vocabularies에는 본문에 적힌 모양 그대로 나오는 어려운 낱말 5개를 중요한 것부터 넣고, 이 기사에서 쓰인 뜻을 정확하게 풀이한다. think는 본문을 읽고 스스로 생각해 볼 열린 질문으로, 본문과 다른 내용이나 정해진 결론을 깔고 묻지 않는다.
     5. 표·그래프(visual): 원문에 '같은 것을 같은 단위로 잰' 숫자가 2~5개 있을 때만 만든다. (좋은 예: 분야별 권고안 건수 / 나쁜 예: 팀 수와 사람 수, 증가율과 비용 비율처럼 서로 다른 것을 잰 숫자) 숫자는 원문에 적힌 그대로만 쓰고, 계산해서 새 숫자를 만들거나 지어내지 않는다. 항목마다 measure에는 무엇을 잰 값인지(모든 항목이 똑같아야 함), evidence에는 그 숫자가 적힌 원문 구절을 글자 그대로 옮긴다. 비교할 숫자가 없으면 visual은 반드시 null로 둔다. type은 크기 비교면 "bar", 목록 정리는 "table"로 하고, label은 어린이가 이해할 짧은 말로 쓴다.
     6. 난이도 ({grade_text} 기준 — 반드시 지킬 것):
 {level_rules_block}
@@ -1587,7 +1592,7 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
 #  12-31 발행분에서 '증명했다고 발표했으나 검증 전'인 일이 해결된 일로, 서로 다른 두 성과가 한 가지로,
 #  한 연구원의 말이 '과학자들'의 말로 바뀌었다. 숫자는 모두 원문과 같아 숫자 검사로는 잡을 수 없었다.
 #  세 겹으로 확인하고, 하나라도 지적하면 틀린 것으로 본다.
-#  1) 규칙: 문장마다 근거 원문 번호가 있는지, 멀리 떨어진 원문을 묶지 않았는지, 원문에 없는 숫자나
+#  1) 규칙: 문장마다 근거 원문 번호가 있는지, 같은 말을 되풀이하지 않는지, 원문에 없는 숫자나
 #     '과학자들' 같은 넓힌 주어가 없는지, '검증 전' 같은 단서를 빼지 않았는지 코드로 본다.
 #  2) 짝 대조: 기사 문장과 그 근거 원문만 나란히 놓고 뜻이 같은지 본다 (양이 많아 lite 모델이 맡는다).
 #  3) 전체 대조: 상위 모델이 원문 전체와 견주어 빠진 맥락, 달라진 평가를 본다.
@@ -1643,8 +1648,11 @@ def _rule_problems(place, text, src, sentences, source):
         out.append(f"원문에 없는 숫자입니다: {', '.join(numbers)}")
     if not src or not all(1 <= n <= len(sentences) for n in src):
         return out + ["근거로 삼은 원문 문장 번호가 없습니다"]
-    if place[0] == "body" and src[-1] - src[0] > 3:
-        out.append(f"멀리 떨어진 원문 {src}번을 한 문장에 묶었습니다. 한 곳의 내용만 남기고 src에도 그 번호만 적으세요")
+    odd = sorted({ch for ch in text if re.match(r"[\u0370-\u04FF\u3040-\u30FF\u4E00-\u9FFF]", ch) and ch not in source["title"] + source["content"]})
+    if odd:
+        out.append(f"원문에 없는 외국 글자가 섞였습니다: {''.join(odd)}")
+    if len(src) > 4:
+        out.append("한 문장에 너무 많은 내용을 묶었습니다. 가장 중요한 내용 하나만 남기세요")
     base = " ".join([source["title"]] + [sentences[n - 1] for n in src])
     crowd = next((x for x in _CROWD_RE.findall(text) if x not in base and not ("학자" in x and re.search(r"학계|학자들", base))), None)
     if crowd:
@@ -1654,19 +1662,32 @@ def _rule_problems(place, text, src, sentences, source):
     return out
 
 PAIR_BATCH = 4
-_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 앞뒤 원문이야. '그', '이를'이 누구·무엇인지, 언제 일인지 알아볼 때만 써.
+_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 원문 제목과 앞뒤 문장이야. 누가·언제·무엇에 관한 이야기인지는 [문맥]에 있어도 근거로 인정해. '(제목)'이 붙은 것은 신문 제목이라 짧게 줄이거나 '우리나라'처럼 당연한 말로 바꾸어도 되고, 없는 일을 만들거나 뜻을 부풀렸을 때만 틀린 것이다.
 
 짝마다 이 차례로 적어.
-- parts: 기사 문장을 뜻이 되는 가장 작은 조각들로 나누고, 조각마다 원문의 어느 말이 뒷받침하는지 적는다. 뒷받침하는 말이 없으면 "없음". ('다만', '또한' 같은 잇는 말은 조각으로 세지 않는다)
+- parts: 기사 문장을 뜻이 되는 가장 작은 조각들로 나누고, 조각마다 원문의 어느 말이 뒷받침하는지 적는다. 뒷받침하는 말이 없으면 "없음". 원문에 없는 보기나 예('~ 같은')를 덧붙인 것도 "없음"이다. (어려운 낱말 뒤 괄호 속 풀이, '다만'·'또한' 같은 잇는 말은 조각으로 세지 않는다)
 - who: 원문에서 말하거나 한 사람·기관 → 기사에서 말하거나 한 사람·기관. (한 사람 → '과학자들'이면 다르다)
 - sure: 원문의 확실한 정도(이미 일어남 / 발표·주장 / 예상·기대 / 계획·목표 / 검증 전) → 기사의 확실한 정도.
-- scope: 꾸미는 말·숫자·까닭·결과가 원문과 같은 대상에 붙어 있는가. 범위가 넓어지거나 좋고 나쁨의 평가가 달라졌는가.
+- scope: 꾸미는 말·숫자·까닭·결과가 원문과 같은 대상에 붙어 있는가. [원문]에 " … "가 있으면 서로 떨어져 있던 문장들이다. 기사가 그 둘을 '~해서', '~을 통해', '~을 들여'처럼 이어 썼는데 원문이 직접 이어 말하지 않았으면 다른 것이다. 범위가 넓어지거나 좋고 나쁨의 평가가 달라졌는가.
 - ok: 위에서 달라진 것이나 "없음"이 하나라도 있으면 false, 없으면 true.
 - problem: false면 무엇이 다른지와 원문의 바른 내용을 한 문장으로. true면 빈 문자열.
 """
 
-def _check_pairs(pairs):
-    """[(원문, 문맥, 문장)]을 몇 개씩 묶어 뜻이 같은지 묻는다. {순번(0부터): 틀린 점}을 돌려준다."""
+def _pair_source(src, sentences, title):
+    """짝 대조에 줄 (원문, 문맥). 떨어져 있던 문장 사이에는 ' … '를 넣고, 문맥에는 글 첫머리와 바로 앞뒤 문장을 넣는다."""
+    base = sentences[src[0] - 1]
+    for a, b in zip(src, src[1:]):
+        base += (" " if b == a + 1 else " … ") + sentences[b - 1]
+    near = sorted({1, 2} | {i for n in src for i in range(n - 3, n + 2)})
+    return base, f"제목: {title} / " + " ".join(sentences[i - 1] for i in near if 1 <= i <= len(sentences) and i not in src)
+
+def _check_pairs(pairs, passes=1):
+    """[(원문, 문맥, 문장)]을 몇 개씩 묶어 뜻이 같은지 묻는다. {순번(0부터): 틀린 점}을 돌려준다.
+    passes=2면 묶음을 바꿔 한 번 더 묻고 지적을 합친다 (2026-12-31 시험: 맞는 문장을 잘못 지적한 일은 없었고,
+    틀린 문장은 한 번에 3분의 2쯤 찾았다)."""
+    if passes > 1:
+        turned = _check_pairs(pairs[::-1], passes - 1)
+        return {**{len(pairs) - 1 - i: text for i, text in turned.items()}, **_check_pairs(pairs)}
     def ask(start):
         batch = pairs[start:start + PAIR_BATCH]
         prompt = _PAIR_GUIDE + "\n" + "\n\n".join(
@@ -1702,6 +1723,7 @@ def _check_whole(lines, source):
 - 숫자·날짜·이름·기관·범위가 원문과 다르다
 - (낱말 풀이) 뜻이 틀렸거나 이 기사에서 쓰인 뜻이 아니다. 원문에 없어도 뜻이 맞으면 괜찮다
 - (생각해 볼 질문) 기사와 다른 내용을 사실인 것처럼 깔고 묻는다
+- 앞 문장과 같은 내용을 되풀이한다. 처음 나온 사람인데 누구인지 알 수 없다. 맞춤법·띄어쓰기가 틀렸다
 
 [원문]
 제목: {source['title']}
@@ -1729,11 +1751,14 @@ def find_fact_problems(data, source, unchanged=(), whole=True):
         if found:
             problems[n] = found
         elif text not in unchanged:
-            near = [i for i in (src[0] - 2, src[0] - 1, src[-1] + 1) if 1 <= i <= len(sentences) and i not in src]
-            pairs.append((" ".join(sentences[i - 1] for i in src), f"제목: {source['title']} / " + " ".join(sentences[i - 1] for i in near), text))
+            pairs.append((*_pair_source(src, sentences, source["title"]), ("(제목) " if place[0] == "title" else "") + text))
             numbers.append(n)
+    body = [(n, text) for n, (place, text, _src) in enumerate(lines, 1) if place[0] == "body"]
+    for i, (n, text) in enumerate(body):
+        if any(_overlap(text, [before]) > 0.6 or _overlap(before, [text]) > 0.75 for _n, before in body[:i]):
+            problems.setdefault(n, []).append("앞 문장과 같은 내용입니다. 원문의 다른 내용으로 바꾸거나 빼세요")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        by_pair = pool.submit(_check_pairs, pairs)
+        by_pair = pool.submit(_check_pairs, pairs, 2)
         by_whole = pool.submit(_check_whole, lines, source) if whole else None
         for i, text in by_pair.result().items():
             problems.setdefault(numbers[i], []).append(text)
@@ -1746,7 +1771,7 @@ def _fix_facts(lines, problems, source, spec):
     notes = "\n".join(f"{n}번: " + " / ".join(problems[n]) for n in sorted(problems))
     rules = "\n".join(f"- {r}" for r in spec["level_rules"])
     prompt = f"""너는 어린이 신문의 교열 기자야. 사실 확인에서 지적된 문장만 [원문]에 맞게 고쳐 줘.
-- 원문의 한 문장(많아야 붙어 있는 두세 문장)을 골라 쉬운 말로 옮겨 적는다고 생각하고 고친다. 그 원문 번호를 src에 적는다.
+- 원문의 한두 문장을 골라 쉬운 말로 옮겨 적는다고 생각하고 고친다. 그 원문 번호를 src에 적는다. 원문에 없는 보기나 예를 덧붙이지 않는다.
 - 원문의 단서(발표·주장·예상·검증 전·계획)와 말한 사람을 살려 쓴다. 원문에 없는 까닭·결과·평가를 넣지 않는다.
 - 앞뒤 문장과 자연스럽게 이어지고, 다른 문장에 이미 있는 말을 되풀이하지 않게 한다. 신문 문체(~다.)로 쓴다. 낱말 풀이는 뜻만 쓰고, 생각해 볼 질문은 질문으로 쓴다.
 - 원문으로 뒷받침할 수 없거나 다른 문장과 겹치면 text를 빈 문자열로 두어 뺀다 (제목과 한 줄 요약은 뺄 수 없다).
@@ -1763,7 +1788,7 @@ def _fix_facts(lines, problems, source, spec):
 
 [출력 JSON 형식] (이 JSON만 출력. 지적된 번호만 모두 넣을 것. text에는 번호나 '(1문단)' 같은 표시를 넣지 말 것)
 {{"fixes": [{{"no": 1, "text": "고친 글", "src": [3]}}]}}"""
-    fixes = _ask_json(prompt, role="write").get("fixes")
+    fixes = _ask_json(prompt, role="fix").get("fixes")
     out = {}
     for f in fixes if isinstance(fixes, list) else []:
         if isinstance(f, dict) and f.get("no") in problems:
@@ -1821,13 +1846,17 @@ def verify_facts(data, source, spec):
         if round_no < FACT_FIX_ROUNDS:
             data = _apply_fixes(data, lines, _fix_facts(lines, problems, source, spec))
             continue
-        # 고쳐도 통과하지 못한 문장은 뺀다
+        # 고쳐도 통과하지 못한 문장은 뺀다. 제목·한 줄 요약은 뺄 수 없으므로 한 번 더 물어 또 지적되면 기사를 싣지 않는다
+        head = {**data, "_units": {**data["_units"], "body": []}, "vocabularies": [], "think": "", "visual": None}
         if any(lines[n - 1][0][0] in ("title", "lede") for n in problems):
-            print("  ❌ 제목이나 한 줄 요약이 원문과 맞지 않아 싣지 않습니다.")
-            return None
+            again = find_fact_problems(head, source, passed, whole=False)[1]
+            if again:
+                print(f"  ❌ 제목이나 한 줄 요약이 원문과 맞지 않아 싣지 않습니다: {list(again.values())[0][0][:140]}")
+                return None
+            problems = {n: v for n, v in problems.items() if lines[n - 1][0][0] not in ("title", "lede")}
         print(f"  ✂️ 확인되지 않은 {len(problems)}곳을 뺍니다.")
         data = _apply_fixes(data, lines, {n: {"text": "", "src": []} for n in problems})
-    data["vocabularies"] = _clean_vocabularies(data)
+    data["vocabularies"] = _clean_vocabularies(data)[:3]
     data.pop("_units")
     if not _meets_minimum_floor(data, spec["count"], spec["check"]):
         print("  ❌ 틀린 문장을 빼고 나니 기사가 너무 짧거나 문단이 비어 싣지 않습니다.")
@@ -2205,7 +2234,7 @@ def _review_worksheet(sheet, article, paragraphs):
         '"shortError": "기사와 어긋나거나 질문에 맞지 않는 점. 없으면 빈 문자열", '
         '"wrongMeanings": [{"no": 국어사전의 뜻과 다르거나 이 기사에서 쓰인 뜻이 아닌 뜻풀이의 번호, "problem": "틀린 점"}], '
         '"sample": "예시 답안의 맞춤법과 문법을 바로잡은 글. 고칠 것이 없으면 그대로"}')
-    review = _ask_json(prompt, role="check")
+    review = _ask_json(prompt, role="review")
     problems = []
     for key, name in (("summary", "summaryError"), ("short", "shortError")):
         error = _ws_text(review.get(name))
