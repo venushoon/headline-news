@@ -7,6 +7,7 @@ import csv
 import json
 import random
 import itertools
+import threading
 import time
 import datetime
 import pytz
@@ -25,17 +26,17 @@ from google.genai import types
 # 0. 무료 한도 가드 & 공통 설정
 # ==========================================
 # 💡 무료 범위 보장 장치 (신문 발행은 Gemini 무료 등급 안에서만 동작):
-#  - 실행당 Gemini 호출 횟수 상한(MAX_GEMINI_CALLS). 보통은 기사 선정(1) + 재작성(2개 × 학년 2개)
-#    + 짧은 기사 보강(최대 4)으로 10회 안팎이고, 학습지(기사마다 문제 내기 + 다시 풀기 + 검토)가
-#    12~16회 더해진다. 503 재시도·예비 기사까지 전부 이 횟수에 포함된다.
+#  - 실행당 Gemini 호출 횟수 상한(MAX_GEMINI_CALLS). 보통은 기사 선정(1) + 기사마다 쓰기·보강(1~2),
+#    사실 대조(짝 대조 3~6 + 전체 대조 1~2)와 고쳐 쓰기(0~2), 성취기준(1), 학습지(3~9)로 80회 안팎이다.
+#    503 재시도·예비 기사까지 전부 이 횟수에 포함된다.
 #    상한에 닿으면 그때까지 완성한 기사를 발행하고, 부족분은 다음 실행이 채운다.
 #  - 오늘 신문이 학년마다 2개씩 다 있고 학습지도 다 있으면 Gemini를 한 번도 부르지 않고 종료한다
 #    (워크플로우의 '확인 실행'이 공짜로 동작하는 이유).
 #  - 원문 본문 수집은 일반 HTTP라 API 비용이 없고, 프롬프트에 넣는
 #    본문 길이를 잘라 입력 토큰 증가도 제한한다.
-#  - 모델은 1-1절의 후보 목록(고정 1순위 + 허용 목록)을 순서대로 쓴다.
-MAX_GEMINI_CALLS = 32  # 2026-12-23: 24→32 (예비 기사·분량 보강 여유; flash-lite 무료 한도는 모델당 500회/일)
-POLISH_MIN_REMAINING = 12  # 남은 호출이 이보다 적으면 분량 보강을 하지 않는다 (다른 기사 작성이 먼저)
+#  - 모델은 1-1절의 역할별 후보 목록을 순서대로 쓴다.
+MAX_GEMINI_CALLS = 180  # 2026-12-31: 32→180 (사실 대조 추가. 대부분 하루 500회인 lite 모델이 맡는다)
+POLISH_MIN_REMAINING = 80  # 남은 호출이 이보다 적으면 분량 보강을 하지 않는다 (다른 기사 작성이 먼저)
 EXTENDED_MAX_ATTEMPTS = 4  # 2026-11-21: 문단 수 부족(빈 문단 등)으로만 탈락한 판의 시도 상한 (기본 2회 → 4회; 실행 #128 5~6학년판 누락 사례)
 _gemini_call_count = 0
 # 503(과부하)은 같은 모델로 지수 백오프 재시도 후 다음 후보로 내려간다 (2026-11-26: 5초×1회 → 5·15·45초)
@@ -57,59 +58,72 @@ def _classify_gemini_error(e):
         return "unavailable"  # 응답 지연·연결 끊김도 일시 장애로 보고 재시도한다
     return "other"
 
-def call_gemini(contents, config=None, optional=False):
+_call_lock = threading.Lock()  # 여러 대조를 동시에 돌리므로 횟수·모델 상태를 잠그고 바꾼다
+_dead_models = set()  # 하루 한도가 끝났거나 없는 모델 (이번 실행에서는 다시 부르지 않는다)
+_busy_until = {}      # 과부하·시간 초과가 난 모델 → 이 시각까지는 다른 모델을 먼저 쓴다
+
+def _usable_models(role):
+    """role이 쓸 수 있는 모델을 부를 순서대로. 방금 막혔던 모델은 뒤로 보낸다."""
+    names = [n for n in MODEL_CANDIDATES[role] if n not in _dead_models]
+    now = time.time()
+    return sorted(names, key=lambda n: _busy_until.get(n, 0) > now)  # 안정 정렬이라 원래 순서는 유지된다
+
+def call_gemini(contents, config=None, optional=False, role="write"):
     """모든 Gemini 호출의 단일 통로.
 
+    - role(쓰기·대조 등)마다 후보 모델 목록이 따로 있다 (1-1절).
     - 호출 횟수를 세어 실행당 상한(MAX_GEMINI_CALLS)을 지킨다.
-    - 503(일시 과부하): 같은 모델로 한 번 더 시도하고, 그래도 503이면
-      다음 후보 모델로 내려가 시도한다 (2026-11-24 실행 #139: 3.5 과부하가
-      발행 내내 이어져 기사 3개가 응답 자체를 못 받고 탈락한 사례).
-    - 429(쿼터)·404(모델 없음): 다음 후보 모델로 내려가 시도한다.
-      후보가 더 없으면 QuotaExceededError를 낸다(완성분만 발행하고 다음 실행이 채운다).
-    - optional=True(분량 보강처럼 없어도 되는 호출)는 오류가 나면 재시도·모델 전환 없이 바로 포기한다.
+    - 503(과부하)은 금방 풀리는 일이 많아 같은 모델로 두 번 더 부르고, 시간 초과는 바로 다음 모델로 넘어간다.
+      후보를 다 돌아도 안 되면 쉬었다가 처음부터 다시 돈다 (UNAVAILABLE_BACKOFF_SECONDS).
+    - 429 가운데 '분당' 한도는 기다렸다가 같은 모델로 다시 부르고, 하루 한도·404(모델 없음)인 모델은 뺀다.
+      남은 모델이 없으면 QuotaExceededError를 낸다(완성분만 발행하고 다음 실행이 채운다).
+    - optional=True(분량 보강처럼 없어도 되는 호출)는 오류가 나면 바로 포기한다.
     """
-    global _gemini_call_count, _model_index
-    unavailable_retries = 0
-    while True:
-        if _gemini_call_count >= MAX_GEMINI_CALLS:
-            raise QuotaExceededError(
-                f"실행당 Gemini 호출 상한({MAX_GEMINI_CALLS}회)에 도달해 중단합니다.")
-        _gemini_call_count += 1
-        model = MODEL_CANDIDATES[_model_index]
-        try:
-            return client.models.generate_content(
-                model=model, contents=contents, config=config)
-        except Exception as e:
-            if optional:
-                raise
-            kind = _classify_gemini_error(e)
-            if kind in ("quota", "not_found"):
-                if _model_index + 1 < len(MODEL_CANDIDATES):
-                    _model_index += 1
-                    print(f"  🔀 모델 {model} 사용 불가({kind}) → 다음 후보 "
-                          f"{MODEL_CANDIDATES[_model_index]}로 전환합니다.")
-                    unavailable_retries = 0
-                    continue
-                raise QuotaExceededError(
-                    f"사용 가능한 후보 모델이 없습니다. 마지막 오류: {str(e)[:200]}") from e
-            if kind == "unavailable":
-                if unavailable_retries < len(UNAVAILABLE_BACKOFF_SECONDS):
-                    wait = UNAVAILABLE_BACKOFF_SECONDS[unavailable_retries]
-                    unavailable_retries += 1
-                    print(f"  ⚠️ 모델 {model} 일시 과부하(503) — {wait}초 뒤 같은 모델로 재시도합니다 "
-                          f"({unavailable_retries}/{len(UNAVAILABLE_BACKOFF_SECONDS)}).")
-                    time.sleep(wait)
-                    continue
-                # 백오프 재시도까지 503이면 과부하가 이어지는 것으로 보고 다음 후보로 전환
-                if _model_index + 1 < len(MODEL_CANDIDATES):
-                    _model_index += 1
-                    print(f"  🔀 모델 {model} 과부하 지속(503) → 다음 후보 "
-                          f"{MODEL_CANDIDATES[_model_index]}로 전환합니다.")
-                    unavailable_retries = 0
-                    continue
-                raise QuotaExceededError(
-                    f"모든 후보 모델이 과부하(503) 상태입니다. 마지막 오류: {str(e)[:200]}") from e
-            raise
+    global _gemini_call_count
+    last_error = None
+    for pause in [0] + UNAVAILABLE_BACKOFF_SECONDS:
+        time.sleep(pause)
+        for model in _usable_models(role):
+            quick_retries = minute_waits = 0
+            while True:
+                with _call_lock:
+                    if _gemini_call_count >= MAX_GEMINI_CALLS:
+                        raise QuotaExceededError(
+                            f"실행당 Gemini 호출 상한({MAX_GEMINI_CALLS}회)에 도달해 중단합니다.")
+                    _gemini_call_count += 1
+                cfg = (config or types.GenerateContentConfig()).model_copy(update={
+                    "thinking_config": types.ThinkingConfig(thinking_level=THINKING_LEVELS.get((role, model)) or
+                                                            THINKING_LEVELS.get(model, "low"))})
+                started = time.time()
+                try:
+                    response = client.models.generate_content(model=model, contents=contents, config=cfg)
+                    with _call_lock:
+                        _model_usage[model] = _model_usage.get(model, 0) + 1
+                    return response
+                except Exception as e:
+                    if optional:
+                        raise
+                    last_error = e
+                    kind = _classify_gemini_error(e)
+                    if kind == "other":
+                        raise
+                    if kind == "quota" and "PerDay" not in str(e) and minute_waits < 4:
+                        minute_waits += 1
+                        time.sleep(20)
+                        continue
+                    if kind == "unavailable" and time.time() - started < 15 and quick_retries < 2:
+                        quick_retries += 1
+                        time.sleep(4 * quick_retries)
+                        continue
+                    if kind == "unavailable" or "PerDay" not in str(e) and kind == "quota":
+                        _busy_until[model] = time.time() + 180
+                    else:
+                        _dead_models.add(model)
+                    print(f"  🔀 {model} 사용 불가({kind}, {time.time() - started:.0f}초) → 다음 후보로 ({role})")
+                    break
+        if not _usable_models(role):
+            break
+    raise QuotaExceededError(f"사용 가능한 후보 모델이 없습니다({role}). 마지막 오류: {str(last_error)[:200]}")
 
 BROWSER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -129,13 +143,14 @@ db = None
 
 def init_services():
     """Gemini·Firebase 클라이언트와 모델 후보 목록을 초기화한다 (main()에서 한 번 호출)."""
-    global client, db, MODEL_CANDIDATES, _model_index
+    global client, db, MODEL_CANDIDATES
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         print("\n⚠️ [오류] .env 파일에서 'GEMINI_API_KEY'를 찾을 수 없습니다.\n")
         sys.exit(1)
-    # 응답이 없는 호출 하나가 실행 전체를 붙잡지 않도록 시간 제한을 둔다 (밀리초)
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
+    # 응답이 없는 호출 하나가 실행 전체를 붙잡지 않도록 시간 제한을 둔다 (밀리초).
+    # 붐빌 때는 긴 대조 하나에 90초 넘게 걸리기도 한다 (2026-12-31 실측). 그보다 늦으면 다른 모델로 넘어간다
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=100_000))
 
     if not firebase_admin._apps:
         try:
@@ -147,61 +162,44 @@ def init_services():
     db = firestore.client(database_id="headline-news-d6a13")
 
     MODEL_CANDIDATES = build_model_candidates(client)
-    _model_index = 0
-    print(f"🧠 모델 후보 목록: {MODEL_CANDIDATES}")
+    for role, names in MODEL_CANDIDATES.items():
+        print(f"🧠 모델 후보 ({role}): {names}")
 
 # ==========================================
 # 1-1. 모델 후보 목록 (고정 1순위 + 허용 목록 폴백)
 # ==========================================
-# 💡 정책 (2026-11-15):
-#  - 1순위는 무료로 검증된 모델로 고정한다. 새 모델이 나와도 자동 승격하지 않는다.
-#  - 429(쿼터)·404(모델 없음)일 때, 그리고 503 과부하가 재시도 후에도 이어질 때 아래 허용 목록 순서대로 내려간다.
-#  - 자동 감지는 허용 패턴(gemini-X.Y-flash-lite 로 정확히 끝나는 이름)에 맞는
-#    새 모델을 후보 맨 뒤에 보충하는 용도로만 쓴다. -tts/-image 같은 변종은
-#    JSON 모드 미지원·별도 쿼터 문제로 반드시 제외한다.
-#  - 무료 여부는 API로 판정할 수 없으므로, 이 목록 자체가 허용 범위다.
-#    모델을 1순위로 올리려면 사람이 검증한 뒤 이 목록의 순서를 직접 바꾼다.
+# 💡 정책 (2026-11-15, 2026-12-31 역할별로 나눔):
+#  - 후보와 순서는 사람이 정한다. 새 모델이 나와도 자동으로 넣지 않는다.
+#  - 무료 여부는 API로 판정할 수 없으므로, 이 목록 자체가 허용 범위다. 공식 요금표에서 무료 등급이
+#    'Free of charge'인 모델만 넣는다 (2026-12-31 확인. carbon·neon·pro는 무료가 아니라서 넣지 않는다).
+#  - 무료 하루 한도는 모델마다 따로 센다. lite는 500회, 그 밖의 상위 모델은 20회뿐이다(2026-12-31 오류 응답으로 확인).
+#    그래서 양이 많은 '짝 대조'는 lite에, 기사 쓰기와 '전체 대조'는 상위 모델에 나누어 맡긴다.
+#  - lite에게 원문 전체를 주고 틀린 곳을 찾게 하면 거의 못 찾는다(8개 중 3개). 문장과 근거를 짝지어 주면
+#    8개 중 6개를 찾는다 (2026-12-31 실제 오류로 시험). check에는 lite를 넣지 않는다.
 # 2026-11-26: gemini-2.5-flash-lite는 신규 사용자에게 404(서비스 종료)라 제거했다
 #  (11-26 05:00 실행에서 3.5·3.1이 503일 때 대신하지 못해 발행이 중단됨).
-#  gemini-4-hydrogen은 공식 문서상 무료 등급 제공(요금 0, 호출 제한만 있음)이라 마지막 예비로 추가한다.
-MODEL_ALLOWLIST = [
-    "gemini-3.5-flash-lite",  # 1순위 — 검증됨 (2026-11-14~15 실제 발행에 사용)
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",      # 무료 등급 예비 (2026-11-12 GA)
-]
-
-# 모델 목록 API에는 보이지만 실제로는 404인(신규 사용자 차단·종료) 모델 — 자동 감지에서 제외
-RETIRED_MODELS = {"gemini-2.5-flash-lite"}
+LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+ROLE_MODELS = {
+    "simple": LITE_MODELS + ["gemini-3-flash-preview"],                        # 기사 고르기, 학습지 다시 풀기
+    "write": ["gemini-3.6-flash", "gemini-3-flash-preview"] + LITE_MODELS,  # 기사·학습지 쓰기, 고치기
+    "pairs": ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash"],  # 문장과 근거의 짝 대조
+    "check": ["gemini-3.8-flash", "gemini-helium", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-4-hydrogen"],  # 전체 대조·검수
+    "judge": ["gemini-helium", "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-4-hydrogen"],  # 성취기준이 맞는지
+}
+# 생각하는 정도. 적지 않은 모델은 low. 짝 대조는 꼼꼼히 따져야 해서 lite도 high로 한다
+THINKING_LEVELS = {("pairs", "gemini-3.5-flash-lite"): "high", "gemini-3.1-flash-lite": "low"}
 
 def build_model_candidates(client):
-    """허용 목록 순서 + 감지된 신규 lite 모델(맨 뒤)로 후보 목록을 구성한다.
-
-    모델 목록 조회가 되면 허용 목록 중 실제 존재하는 것만 남기고,
-    조회에 실패하면 허용 목록을 그대로 쓴다.
-    """
+    """역할별 후보 목록. 모델 목록 조회가 되면 실제 있는 것만 남기고, 실패하면 목록을 그대로 쓴다."""
     try:
         available = {m.name.replace("models/", "") for m in client.models.list()}
     except Exception as e:
         print(f"⚠️ 모델 목록 조회 실패, 허용 목록 그대로 사용: {e}")
-        return list(MODEL_ALLOWLIST)
+        return {role: list(names) for role, names in ROLE_MODELS.items()}
+    return {role: [n for n in names if n in available] or list(names) for role, names in ROLE_MODELS.items()}
 
-    candidates = [name for name in MODEL_ALLOWLIST if name in available]
-    if not candidates:
-        print("⚠️ 허용 목록 모델이 조회 목록에 없어 허용 목록 그대로 사용합니다.")
-        candidates = list(MODEL_ALLOWLIST)
-
-    extras = []
-    for name in available:
-        match = re.fullmatch(r"gemini-(\d+)\.(\d+)-flash-lite", name)
-        if match and name not in candidates and name not in RETIRED_MODELS:
-            extras.append(((int(match.group(1)), int(match.group(2))), name))
-    extras.sort(reverse=True)
-    if extras:
-        print(f"ℹ️ 감지된 신규 lite 모델을 후보 맨 뒤에 보충: {[n for _, n in extras]}")
-    return candidates + [name for _, name in extras]
-
-MODEL_CANDIDATES = []  # init_services()에서 채워진다
-_model_index = 0
+MODEL_CANDIDATES = {}  # init_services()에서 채워진다
+_model_usage = {}      # 모델 → 성공한 호출 수 (실행 끝에 기록)
 
 # ==========================================
 # 2. 요일별 테마 및 뉴스 검색 로직
@@ -517,7 +515,8 @@ def _decode_html_bytes(raw, content_type_charset):
 
 # 대표 사진으로 쓰면 안 되는 이미지 주소 조각 (로고·아이콘·광고·프로필 등)
 _IMAGE_EXCLUDE = ("logo", "icon", "sprite", "avatar", "profile", "banner",
-                  "advert", "/ads/", "blank", "placeholder", "favicon")
+                  "advert", "/ads/", "blank", "placeholder", "favicon",
+                  "/share/", "opengraph", "default", "noimage", "no_image", "no-image")
 
 def _usable_image_url(raw_url, base_url):
     """사진 주소로 쓸 만한지 검사하고 절대 주소로 바꿔 돌려준다. 아니면 None."""
@@ -533,82 +532,70 @@ def _usable_image_url(raw_url, base_url):
         return None
     return url
 
+def _image_stem(url):
+    """사진 파일 이름에서 크기 표시를 뗀 것. '114406_339947_221_v150.jpg' → '114406_339947_221'"""
+    name = urllib.parse.urlparse(url or "").path.rsplit("/", 1)[-1].lower()
+    return re.sub(r"(?:_v\d+|_\d+x\d+)?\.[a-z]+$", "", name)
+
 class _ImageExtractor(HTMLParser):
-    """원문 페이지에서 대표 사진 후보를 모은다.
-    우선순위: og:image > twitter:image > 본문 첫 <img> (캡션·alt 포함)."""
+    """원문 페이지가 '이 기사의 대표 사진'으로 밝힌 것(og:image, twitter:image)과 사진 설명을 모은다."""
     def __init__(self):
         super().__init__()
-        self.og_image = ""
-        self.og_caption = ""
-        self.twitter_image = ""
-        self.body_images = []  # (src, alt)
-        self._in_figcaption = False
-        self._caption_buf = []
-        self.captions = []
+        self.images = []    # 대표 사진 후보 주소
+        self.alt = ""
+        self.captions = []  # (바로 앞 사진의 파일 이름, 설명)
+        self._last_stem = ""
+        self._buf = None
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "meta":
             key = (a.get("property") or a.get("name") or "").lower()
             content = a.get("content") or ""
-            if key == "og:image" and not self.og_image:
-                self.og_image = content
-            elif key in ("og:image:alt", "twitter:image:alt") and not self.og_caption:
-                self.og_caption = content
-            elif key == "twitter:image" and not self.twitter_image:
-                self.twitter_image = content
+            if key in ("og:image", "twitter:image") and content:
+                self.images.append((key, content))
+            elif key in ("og:image:alt", "twitter:image:alt") and not self.alt:
+                self.alt = content
         elif tag == "img":
-            src = a.get("src") or a.get("data-src") or a.get("data-original") or ""
-            # 너비·높이가 작게 적힌 장식용 이미지는 제외
-            try:
-                w = int(re.sub(r"[^0-9]", "", a.get("width") or "") or 0)
-                h = int(re.sub(r"[^0-9]", "", a.get("height") or "") or 0)
-            except ValueError:
-                w = h = 0
-            if (w and w < 300) or (h and h < 150):
-                return
-            if src:
-                self.body_images.append((src, (a.get("alt") or "").strip()))
+            self._last_stem = _image_stem(a.get("src") or a.get("data-src") or a.get("data-original"))
         elif tag == "figcaption":
-            self._in_figcaption = True
-            self._caption_buf = []
+            self._buf = []
 
     def handle_endtag(self, tag):
-        if tag == "figcaption" and self._in_figcaption:
-            self._in_figcaption = False
-            text = " ".join("".join(self._caption_buf).split())
-            if text:
-                self.captions.append(text)
+        if tag == "figcaption" and self._buf is not None:
+            text = " ".join("".join(self._buf).split())
+            if text and self._last_stem:
+                self.captions.append((self._last_stem, text))
+            self._buf = None
 
     def handle_data(self, data):
-        if self._in_figcaption:
-            self._caption_buf.append(data)
+        if self._buf is not None:
+            self._buf.append(data)
 
 def extract_article_image(html_text, base_url):
-    """원문 HTML에서 대표 사진 {url, caption}을 뽑는다. 없으면 None.
+    """원문 HTML에서 대표 사진 {url, caption}을 뽑는다. 마땅한 것이 없으면 None (사진 없이 싣는다).
+    페이지에 있는 다른 사진으로 대신하지 않는다 (2026-12-27·12-31: 대표 사진이 GIF라 쓰지 못하자
+    옆에 있던 다른 기사의 사진과 제목이 실린 사례). 설명도 같은 사진에 붙은 것일 때만 쓴다.
     사진 파일은 복사하지 않고 원본 주소를 참조한다 (비용 0, 출처는 화면에 표기)."""
     try:
         parser = _ImageExtractor()
         parser.feed(html_text)
     except Exception:
         return None
-    caption = " ".join((parser.og_caption or "").split())[:200]
-    for raw in (parser.og_image, parser.twitter_image):
+    for _key, raw in sorted(parser.images, key=lambda x: x[0] != "og:image"):
         url = _usable_image_url(raw, base_url)
         if url:
-            if not caption and parser.captions:
-                caption = parser.captions[0][:200]
-            return {"url": url, "caption": caption}
-    for src, alt in parser.body_images:
-        url = _usable_image_url(src, base_url)
-        if url:
-            cap = caption or " ".join(alt.split())[:200]
-            if not cap and parser.captions:
-                cap = parser.captions[0][:200]
-            return {"url": url, "caption": cap}
+            stem = _image_stem(url)
+            caption = " ".join(parser.alt.split()) or next(
+                (text for s, text in parser.captions if len(stem) >= 6 and s == stem), "")
+            return {"url": url, "caption": caption[:200]}
     return None
 
-def fetch_original_page(url, max_chars=2800, title=""):
+# 원문은 되도록 끝까지 읽는다. 2026-12-31: 앞 2800자만 읽으면 뒤에 나오는 단서·반론을 모른 채 쓰게 된다
+MAX_SOURCE_CHARS = 8000
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+def fetch_original_page(url, max_chars=MAX_SOURCE_CHARS, title=""):
     """원문 페이지에서 (본문 텍스트, 대표 사진)을 함께 추출한다.
     실패/과소 시 본문은 빈 문자열, 사진은 None일 수 있다."""
     try:
@@ -884,24 +871,44 @@ def pick_standards(standards, theme_name, grade_value, article_text, limit=None)
                 picked.append(q.pop(0))
     return picked
 
-def standards_to_csv(picked):
-    out = io.StringIO()
-    writer = csv.writer(out)
-    writer.writerow(["교과", "성취기준 코드", "성취기준"])
-    writer.writerows([st["subject"], st["code"], st["text"]] for st in picked)
-    return out.getvalue()
-
-def clean_standards(data, candidates):
-    """AI가 고른 성취기준을 후보와 대조한다. 후보에 없는 코드는 버리고 설명은 CSV 원문으로 채운다."""
+def match_standards(article, standards, theme_name):
+    """완성한 기사에 '정말 맞는' 성취기준만 골라 [{code, gloss}]로 돌려준다. 없으면 빈 목록이 정상이다.
+    2026-12-31 김님 결정: 억지로 맞추지 않는다. 기사를 쓸 때는 성취기준을 아예 보여 주지 않고(내용이 끌려가지 않게),
+    다 쓴 기사를 두고 따로 판정한다. 근거 문장이 기사에 실제로 있어야 하고, 설명은 CSV 원문으로 채운다."""
+    paragraphs = [b["p"] for b in article["body"] if _is_valid_paragraph(b)]
+    text = " ".join([article["title"], article["lede"]] + paragraphs)
+    candidates = pick_standards(standards, theme_name, article["grade"], text)
+    if not candidates:
+        return []
+    listing = "\n".join(f"{st['code']} ({st['subject']}) {st['text']}" for st in candidates)
+    prompt = (
+        "너는 초등 교육과정 전문가야. 아래 어린이 신문 기사의 내용이 어떤 성취기준과 정말로 맞는지 엄격하게 판정해.\n"
+        "- 성취기준이 가르치려는 핵심 내용을 이 기사가 직접 설명하고 있을 때만 맞는 것이다. 그 내용을 설명하는 기사 문장을 "
+        "sentence에 한 글자도 바꾸지 말고 옮긴다.\n"
+        "- '인공지능', '과학', '사회'처럼 낱말이나 분야만 같은 것은 맞는 것이 아니다. 교사가 다른 자료를 보태거나 "
+        "이야기를 넓혀야 이어지는 것도 맞는 것이 아니다.\n"
+        "- 성취기준이 '무엇을' 배우게 하는지 core에 먼저 적고, 그 '무엇'이 기사의 중심 내용과 같은지 본다. 기사에 한 번 스치는 내용이면 맞지 않는다.\n"
+        "- 조사하기·체험하기·만들기·토의하기·태도 기르기처럼 활동이 중심인 성취기준은 기사를 읽는 것만으로 이루어지지 않으므로, "
+        "그 활동이 다루는 내용을 기사가 자세히 설명할 때만 고른다.\n"
+        "- 맞는 것이 없는 기사가 많다. 없으면 빈 배열로 답한다. 억지로 고르지 않는다. 많아도 2개까지만 고른다.\n\n"
+        f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) + f"\n\n[성취기준 후보]\n{listing}\n\n"
+        '[출력 JSON 형식] (이 JSON만 출력)\n'
+        '{"matches": [{"code": "코드", "core": "성취기준의 핵심 내용", "sentence": "기사 문장", "direct": true}]}')
+    try:
+        found = _ask_json(prompt, role="judge").get("matches")
+    except Exception as e:  # 성취기준은 없어도 되는 정보라 기사 발행을 막지 않는다
+        print(f"  ℹ️ 성취기준 판정을 건너뜁니다: {type(e).__name__}: {str(e)[:120]}")
+        return []
     by_code = {st["code"]: st for st in candidates}
     out = []
-    raw = data.get("standards")
-    for item in raw if isinstance(raw, list) else []:
-        code = _standard_code(item.get("code") if isinstance(item, dict) else item)
-        st = by_code.pop(code, None)  # pop: 같은 코드가 두 번 나오면 한 번만
-        if st:
-            out.append({"code": code, "gloss": st["text"]})
-    return out[:3]
+    for item in found if isinstance(found, list) else []:
+        if not isinstance(item, dict) or item.get("direct") is not True:
+            continue
+        code = _standard_code(item.get("code"))
+        if code in by_code and _find_paragraph(item.get("sentence"), paragraphs):
+            out.append({"code": code, "gloss": by_code.pop(code)["text"]})
+    print(f"  🎯 성취기준: {[x['code'] for x in out] or '맞는 것이 없어 표시하지 않음'}")
+    return out[:2]
 
 # ==========================================
 # 💡 1단계: 규칙 기반 홍보성/저품질 기사 제거
@@ -1013,22 +1020,6 @@ def select_best_articles_for_kids(articles, theme_name, pick_count=5):
 # ==========================================
 # 💡 응답 검증 및 정규화
 # ==========================================
-def normalize_article_body(data):
-    """
-    AI가 body를 ["문장1", "문장2"] 형태(문자열 배열)로 반환하는 경우가 있어,
-    프론트엔드가 기대하는 [{"p": "문장1"}, {"p": "문장2"}] 형태로 통일함.
-    """
-    if not isinstance(data, dict) or not isinstance(data.get("body"), list):
-        return data
-    normalized = []
-    for item in data["body"]:
-        if isinstance(item, dict) and "p" in item:
-            normalized.append({"p": item["p"] if isinstance(item["p"], str) else str(item["p"])})
-        elif isinstance(item, str):
-            normalized.append({"p": item})
-    data["body"] = normalized
-    return data
-
 def is_valid_article(data, expected_paragraphs=None, level_check=None):
     """
     AI 응답이 화면에 정상적으로 표시될 수 있는 최소 요건을 갖췄는지 검증.
@@ -1331,7 +1322,7 @@ def sanitize_visual(data, article_data):
 GRADE_SPECS = {
     "3-4": {
         "count": 3,
-        "roles": ["육하원칙 요약", "배경/설명", "결과/전망"],
+        "roles": ["육하원칙 요약", "배경/설명", "이어지는 사실"],
         "sentences": "각 문단은 3~4문장",  # 2026-12-23: '2문장 이상'이면 40자×6문장=240자라 목표에 못 미쳤다
         "level_rules": [
             "한 문장은 40자 안팎으로 짧게 쓰고, 60자를 넘기지 않는다. 한 문장에는 하나의 정보만 담는다.",
@@ -1344,12 +1335,12 @@ GRADE_SPECS = {
     },
     "5-6": {
         "count": 4,
-        "roles": ["육하원칙 요약", "배경", "자세한 내용 (관련 인물·추가 사실)", "결과/전망"],
+        "roles": ["육하원칙 요약", "배경", "자세한 내용 (관련 인물·추가 사실)", "이어지는 사실"],
         "sentences": "각 문단은 3~4문장",
         "level_rules": [
             "한 문장은 60~80자까지 쓸 수 있고, 원인과 결과를 접속 표현으로 연결해도 좋다.",
             "어려운 용어는 문맥 속에서 풀어 설명하거나 괄호로 뜻을 덧붙인다.",
-            "사실의 배경과 원인, 앞으로 미칠 영향까지 포함해 한 단계 깊게 설명한다.",
+            "원문에 적힌 배경과 원인, 앞으로의 계획까지 포함해 한 단계 깊게 설명한다. 원문에 없으면 쓰지 않는다.",
         ],
         "total_range": (650, 850),
         "check": {"max_sent": 140, "max_avg_sent": 95, "min_total": 420, "max_total": 1100},
@@ -1372,15 +1363,46 @@ def _parse_json(text):
 def _body_total(data):
     return _body_metrics([b["p"] for b in data["body"] if _is_valid_paragraph(b)])[0]
 
-def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, standards, max_retries=2):
-    """기사 하나를 학년 수준에 맞게 다시 쓴다. 쓸 만한 결과를 얻지 못하면 None
-    (그러면 run_pipeline이 예비 기사로 대신한다)."""
+def split_source(content):
+    """원문을 번호 붙일 문장 목록으로 나눈다. 기사·대조·고치기가 모두 이 번호로 근거를 가리킨다."""
+    out = []
+    for line in (content or "").split("\n"):
+        out += [x.strip() for x in _SENTENCE_SPLIT_RE.split(line) if x.strip()]
+    return out
+
+def _numbered_source(article_data):
+    return f"제목: {article_data['title']}\n" + "\n".join(
+        f"[{i}] {x}" for i, x in enumerate(split_source(article_data["content"]), 1))
+
+def _unpack_draft(data):
+    """{"text", "src"} 문장으로 받은 원고를 화면용 모양(title·lede·body)으로 풀고, 문장별 근거는 _units에 남긴다."""
+    if not isinstance(data, dict):
+        raise ValueError("응답이 JSON 객체가 아님")
+    def unit(x):
+        x = x if isinstance(x, dict) else {"text": x}
+        src = x.get("src") if isinstance(x.get("src"), list) else [x.get("src")]
+        return {"text": _ws_text(x.get("text")), "src": sorted({n for n in src if isinstance(n, int) and not isinstance(n, bool)})}
+    body = [[u for u in map(unit, para.get("sentences") if isinstance(para, dict) and isinstance(para.get("sentences"), list) else []) if u["text"]]
+            for para in (data.get("body") if isinstance(data.get("body"), list) else [])]
+    data["_units"] = {"title": unit(data.get("title")), "lede": unit(data.get("lede")), "body": body}
+    return _sync_text(data)
+
+def _sync_text(data):
+    """_units의 문장을 title·lede·body에 옮긴다."""
+    units = data["_units"]
+    data["title"], data["lede"] = units["title"]["text"], units["lede"]["text"]
+    data["body"] = [{"p": " ".join(u["text"] for u in para)} for para in units["body"]]
+    return data
+
+def _draft_article(article_data, theme_name, grade_text, grade_value, max_retries=2):
+    """원문 하나를 학년 수준에 맞게 다시 쓴 원고. 쓸 만한 결과를 얻지 못하면 None.
+    (사실 대조는 이 원고를 받아 rewrite_article_for_kids에서 한다)"""
     spec = GRADE_SPECS.get(grade_value, GRADE_SPECS["3-4"])
     target_count = spec["count"]
     ordinal = ["첫 번째", "두 번째", "세 번째", "네 번째", "다섯 번째"]
     roles_text = " → ".join(spec["roles"])
     body_example = ",\n            ".join(
-        '{"p": "' + f"{ordinal[i]} 문단 ({role})" + '"}'
+        '{"role": "' + f"{ordinal[i]} 문단 ({role})" + '", "sentences": [{"text": "문장", "src": [3]}, {"text": "문장", "src": [4, 5]}]}'
         for i, role in enumerate(spec["roles"]))
     level_rules_block = "\n".join(f"       - {r}" for r in spec["level_rules"])
     total_max = spec["total_range"][1]
@@ -1391,36 +1413,35 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
     sentences_rule = "각 문단은 최소 2문장" if is_short_source else spec["sentences"]
     short_note = ("\n       - 원문이 짧은 기사다. 분량을 채우려고 원문에 없는 내용을 덧붙이지 않는다."
                   if is_short_source else "")
-    candidates = pick_standards(standards, theme_name, grade_value,
-                                article_data["title"] + " " + (article_data.get("content") or ""))
-    standards_csv = standards_to_csv(candidates)
     prompt = f"""
     너는 초등학생의 문해력 향상을 돕는 '어린이 신문 수석 편집장'이야. 
     오늘 신문의 핵심 테마는 '{theme_name}'야.
     아래 제공된 어른들을 위한 뉴스 원문을 바탕으로, 원문의 사실(Fact)을 절대 왜곡하거나 지어내지 말고, 내용 그대로 {grade_text} 수준에 맞게 어휘와 문장만 변환(다시 쓰기)해 줘.
 
     [작성 규칙]
-    1. 팩트 엄수: 원문에 없는 내용을 상상해서 덧붙이거나 사실 관계를 바꾸는 일(할루시네이션)은 절대 금지. 반드시 [원문 기사 정보]의 제목이 가리키는 사건만 쓰고, 원문 본문에 제목과 관계없는 다른 소식이 섞여 있으면 무시할 것.
+    1. 팩트 엄수 (가장 중요): 먼저 원문에서 기사에 쓸 문장을 고르고, 그 문장을 쉬운 말로 바꾸어 쓴다. 기사 문장마다 근거로 삼은 원문 문장의 번호를 src에 적는다.
+       - 한 문장은 원문의 한 문장, 많아야 서로 붙어 있는 두세 문장만 근거로 삼는다. 멀리 떨어진 문장의 내용을 한 문장에 묶지 않는다.
+       - 반드시 [원문 기사 정보]의 제목이 가리키는 사건만 쓰고, 원문 본문에 제목과 관계없는 다른 소식이 섞여 있으면 무시할 것.
+       - 원문에 없는 까닭·결과·평가·전망을 덧붙이지 않는다. '큰 도움이 될 전망이다', '목소리가 커졌다'처럼 그럴듯한 마무리나 배경을 지어내지 않는다.
+       - '발표했다, 주장했다, 예상했다, 아직 검증이 필요하다, 추진할 계획이다' 같은 단서를 빼지 않는다. 확인되지 않은 일이나 앞으로의 계획을 이미 이루어진 일처럼 쓰지 않는다.
+       - 누가 한 말인지 바꾸지 않는다. 한 사람의 의견을 '전문가들은', '과학자들은'처럼 여러 사람의 의견으로 넓히지 않는다.
+       - 서로 다른 일을 한 문장에 묶어 원인과 결과처럼, 또는 같은 일처럼 보이게 하지 않는다. 숫자는 그것이 무엇의 숫자인지 함께 쓰고, 전체의 숫자를 일부의 숫자처럼 쓰지 않는다.
+       - 줄여 쓰다가 뜻이 달라질 것 같으면 그 내용은 아예 빼는 것이 낫다.
     2. 문체: 실제 신문 기사와 같은 객관적인 평어체(~다., ~밝혔다, ~전망이다 등) 사용. 대화체나 존댓말 금지.
-    3. 분량 및 구조: body는 반드시 {target_count}개의 문단(p)으로 구성하며, 문단의 역할은 순서대로 [{roles_text}] 이다. {sentences_rule}으로 작성할 것. body를 비워두거나 문단 개수를 어기는 것은 절대 금지. 특히, 첫 번째 문단(body[0])은 반드시 '누가, 언제, 어디서, 무엇을, 어떻게, 왜(육하원칙)' 했는지가 명확하게 드러나는 핵심 요약(리드문)으로 작성할 것.
-    4. 성취기준 매칭: [성취기준 후보]로 제공된 CSV 데이터를 검토해, 이 기사를 수업에서 읽을 때 실제로 다룰 수 있는 성취기준을 1~2개 골라 standards 배열에 추가할 것. 코드는 목록에 있는 것만 그대로 쓰고, 기사 내용과 이어지는 것이 없으면 빈 배열([])로 둘 것.
+    3. 분량 및 구조: body는 반드시 {target_count}개의 문단으로 구성하며, 문단의 역할은 순서대로 [{roles_text}] 이다. {sentences_rule}으로 작성할 것. body를 비워두거나 문단 개수를 어기는 것은 절대 금지. 특히, 첫 번째 문단(body[0])은 반드시 '누가, 언제, 어디서, 무엇을, 어떻게, 왜(육하원칙)' 했는지가 명확하게 드러나는 핵심 요약(리드문)으로 작성할 것.
+    4. 낱말 풀이와 질문: vocabularies에는 본문에 적힌 모양 그대로 나오는 어려운 낱말 2~3개만 넣고, 이 기사에서 쓰인 뜻을 정확하게 풀이한다. think는 본문을 읽고 스스로 생각해 볼 열린 질문으로, 본문과 다른 내용이나 정해진 결론을 깔고 묻지 않는다.
     5. 표·그래프(visual): 원문에 '같은 것을 같은 단위로 잰' 숫자가 2~5개 있을 때만 만든다. (좋은 예: 분야별 권고안 건수 / 나쁜 예: 팀 수와 사람 수, 증가율과 비용 비율처럼 서로 다른 것을 잰 숫자) 숫자는 원문에 적힌 그대로만 쓰고, 계산해서 새 숫자를 만들거나 지어내지 않는다. 항목마다 measure에는 무엇을 잰 값인지(모든 항목이 똑같아야 함), evidence에는 그 숫자가 적힌 원문 구절을 글자 그대로 옮긴다. 비교할 숫자가 없으면 visual은 반드시 null로 둔다. type은 크기 비교면 "bar", 목록 정리는 "table"로 하고, label은 어린이가 이해할 짧은 말로 쓴다.
     6. 난이도 ({grade_text} 기준 — 반드시 지킬 것):
 {level_rules_block}
        - 본문 전체 분량은 {total_min}~{total_max}자 사이로 맞춘다.{short_note}
 
-    [성취기준 후보 (CSV 형식)]
-    {standards_csv}
-
     [원문 기사 정보]
-    - 제목: {article_data['title']}
-    - 요약문: {article_data['description']}
-    - 원문 본문: {article_data.get('content') or '(원문 본문을 확보하지 못했습니다. 제목과 요약문에 적힌 사실만으로, 있는 내용을 풀어서 다시 쓰세요. 요약에 없는 숫자·인물·장소·이유를 새로 지어내면 안 됩니다.)'}
+    {_numbered_source(article_data)}
 
     [출력 JSON 형식] (반드시 이 JSON 형식만 출력할 것. body는 절대 비우지 말 것)
     {{
-        "title": "기사 제목",
-        "lede": "한 줄 리드",
+        "title": {{"text": "기사 제목", "src": [1]}},
+        "lede": {{"text": "한 줄 리드", "src": [1]}},
         "body": [
             {body_example}
         ],
@@ -1429,15 +1450,7 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
         ],
         "visual": {{"type": "bar", "title": "그래프 제목", "unit": "단위", "items": [{{"label": "항목", "value": 12, "measure": "무엇을 잰 값인지", "evidence": "원문 구절"}}, {{"label": "항목2", "value": 34, "measure": "위와 같은 말", "evidence": "원문 구절"}}]}},
         "think": "생각해볼 질문",
-        "tags": ["태그1", "태그2"],
-        "standards": [
-            {{"code": "코드", "gloss": "내용"}}
-        ],
-        "source": {{
-            "name": "언론사명",
-            "url": "원문 주소"
-        }},
-        "grade": "{grade_value}"
+        "tags": ["태그1", "태그2"]
     }}
     """
 
@@ -1463,7 +1476,7 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
                 attempt_prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    max_output_tokens=8192  # 응답이 중간에 잘려 본문이 비는 것을 방지 (thinking 토큰 포함)
+                    max_output_tokens=16384  # 응답이 중간에 잘려 본문이 비는 것을 방지 (thinking 토큰 포함)
                 ),
                 optional=polishing,
             )
@@ -1471,9 +1484,7 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
                 truncated = "MAX_TOKENS" in str(response.candidates[0].finish_reason)
             except Exception:
                 truncated = False
-            data = normalize_article_body(_parse_json(response.text))
-            if not isinstance(data, dict):
-                raise ValueError("응답이 JSON 객체가 아님")
+            data = _unpack_draft(_parse_json(response.text))
             # 출처·학년군은 모델 응답을 믿지 않고 원본/요청 값으로 직접 주입한다 (URL 변형·grade 오기 방지)
             data["source"] = {
                 "name": article_data.get('source_name') or '구글 뉴스',
@@ -1481,13 +1492,13 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
                 "title": article_data.get('title', ''),  # 중복 기사 방지용 원문 제목
             }
             data["grade"] = grade_value
-            # 대표 사진은 원문에서 뽑은 값을 그대로 쓰고, 표·그래프와 성취기준은 검증을 통과한 것만 남긴다
+            # 대표 사진은 원문에서 뽑은 값을 그대로 쓰고, 표·그래프는 검증을 통과한 것만 남긴다
             data["image"] = article_data.get("image")
             raw_visual = data.get("visual")
             data["visual"] = sanitize_visual(data, article_data)
             if raw_visual and not data["visual"]:
                 print(f"  📊 표·그래프는 검증에 걸려 뺐습니다: {json.dumps(raw_visual, ensure_ascii=False)[:600]}")
-            data["standards"] = clean_standards(data, candidates)
+            data["standards"] = []  # 사실 대조까지 끝난 뒤 match_standards가 채운다
         except QuotaExceededError:
             if best or fallback:
                 return best or fallback
@@ -1570,13 +1581,280 @@ def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, 
     return None
 
 # ==========================================
+# 4-0. 사실 대조 (원문과 문장 단위로 견주기)
+# ==========================================
+# 💡 왜 필요한가 (2026-12-31 김님 결정: 기사 내용과 사실이 가장 중요하다):
+#  12-31 발행분에서 '증명했다고 발표했으나 검증 전'인 일이 해결된 일로, 서로 다른 두 성과가 한 가지로,
+#  한 연구원의 말이 '과학자들'의 말로 바뀌었다. 숫자는 모두 원문과 같아 숫자 검사로는 잡을 수 없었다.
+#  세 겹으로 확인하고, 하나라도 지적하면 틀린 것으로 본다.
+#  1) 규칙: 문장마다 근거 원문 번호가 있는지, 멀리 떨어진 원문을 묶지 않았는지, 원문에 없는 숫자나
+#     '과학자들' 같은 넓힌 주어가 없는지, '검증 전' 같은 단서를 빼지 않았는지 코드로 본다.
+#  2) 짝 대조: 기사 문장과 그 근거 원문만 나란히 놓고 뜻이 같은지 본다 (양이 많아 lite 모델이 맡는다).
+#  3) 전체 대조: 상위 모델이 원문 전체와 견주어 빠진 맥락, 달라진 평가를 본다.
+#  지적된 문장만 고쳐 쓴 뒤 다시 대조한다 (최대 FACT_FIX_ROUNDS번). 그래도 남은 문장은 본문에서 빼고,
+#  제목·한 줄 요약이 남거나 너무 짧아지면 그 기사는 싣지 않는다. 대조할 모델이 모두 막혀도 싣지 않는다.
+FACT_FIX_ROUNDS = 2
+
+def _ask_json(prompt, role):
+    """Gemini에 물어 JSON 객체 하나를 받는다. 형식이 깨지면 한 번 더 묻는다."""
+    for last in (False, True):
+        response = call_gemini(prompt, role=role, config=types.GenerateContentConfig(
+            response_mime_type="application/json", max_output_tokens=16384))
+        try:
+            data = _parse_json(response.text or "")
+            if isinstance(data, list) and len(data) == 1:  # 가끔 객체를 배열로 한 겹 싸서 준다
+                data = data[0]
+            if not isinstance(data, dict):
+                raise ValueError(f"응답이 JSON 객체가 아님: {str(data)[:120]}")
+            return data
+        except ValueError:
+            if last:
+                raise
+
+def _fact_lines(data):
+    """대조할 문장 목록 [(자리, 글, 근거 원문 번호)]. 자리는 ("title",), ("body", 문단, 문장), ("vocab", 번호) 같은 튜플."""
+    units = data["_units"]
+    lines = [(("title",), units["title"]["text"], units["title"]["src"]), (("lede",), units["lede"]["text"], units["lede"]["src"])]
+    lines += [(("body", i, j), u["text"], u["src"]) for i, para in enumerate(units["body"]) for j, u in enumerate(para)]
+    lines += [(("vocab", i), f"{v['word']}: {v['meaning']}", []) for i, v in enumerate(data["vocabularies"])]
+    if data.get("think"):
+        lines.append((("think",), data["think"], []))
+    if data.get("visual"):
+        v = data["visual"]
+        lines.append((("visual",), f"{v['title']} — " + ", ".join(f"{x['label']} {x['value']}{v['unit']}" for x in v["items"]), []))
+    return lines
+
+_PLACE_NAMES = {"title": "제목", "lede": "한 줄 요약", "vocab": "낱말 풀이", "think": "생각해 볼 질문", "visual": "그래프"}
+_FACT_PLACES = ("title", "lede", "body")
+
+def _numbered(lines):
+    return "\n".join(
+        f"{n}. ({_PLACE_NAMES.get(place[0]) or f'{place[1] + 1}문단'}) {text}" for n, (place, text, _src) in enumerate(lines, 1))
+
+_CROWD_RE = re.compile(r"(?:과학자|전문가|연구자|연구원|학자|교수|의사|시민|주민|누리꾼|관계자)들")
+_UNSURE_RE = re.compile(r"추가 검증|검증이 필요|검증과 정리|의혹|추정|잠정|미확인|확인되지 않")
+_UNSURE_KEPT_RE = re.compile(r"검증|의혹|추정|잠정|미확인|확인되지|확인이 필요|발표했|주장|아직")
+
+def _rule_problems(place, text, src, sentences, source):
+    """AI에게 묻지 않고 코드로 알 수 있는 문제점 목록."""
+    out = []
+    numbers = find_unsupported_numbers({"title": text}, source)
+    if numbers:
+        out.append(f"원문에 없는 숫자입니다: {', '.join(numbers)}")
+    if not src or not all(1 <= n <= len(sentences) for n in src):
+        return out + ["근거로 삼은 원문 문장 번호가 없습니다"]
+    if place[0] == "body" and src[-1] - src[0] > 3:
+        out.append(f"멀리 떨어진 원문 {src}번을 한 문장에 묶었습니다. 한 곳의 내용만 남기고 src에도 그 번호만 적으세요")
+    base = " ".join([source["title"]] + [sentences[n - 1] for n in src])
+    crowd = next((x for x in _CROWD_RE.findall(text) if x not in base and not ("학자" in x and re.search(r"학계|학자들", base))), None)
+    if crowd:
+        out.append(f"근거 원문에는 '{crowd}'이라는 말이 없습니다. 원문에서 실제로 말한 사람·기관으로 쓰세요")
+    if _UNSURE_RE.search(base) and not _UNSURE_KEPT_RE.search(text):
+        out.append("원문은 아직 확인되지 않은 일이라고 했는데 그 단서가 빠졌습니다")
+    return out
+
+PAIR_BATCH = 4
+_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 앞뒤 원문이야. '그', '이를'이 누구·무엇인지, 언제 일인지 알아볼 때만 써.
+
+짝마다 이 차례로 적어.
+- parts: 기사 문장을 뜻이 되는 가장 작은 조각들로 나누고, 조각마다 원문의 어느 말이 뒷받침하는지 적는다. 뒷받침하는 말이 없으면 "없음". ('다만', '또한' 같은 잇는 말은 조각으로 세지 않는다)
+- who: 원문에서 말하거나 한 사람·기관 → 기사에서 말하거나 한 사람·기관. (한 사람 → '과학자들'이면 다르다)
+- sure: 원문의 확실한 정도(이미 일어남 / 발표·주장 / 예상·기대 / 계획·목표 / 검증 전) → 기사의 확실한 정도.
+- scope: 꾸미는 말·숫자·까닭·결과가 원문과 같은 대상에 붙어 있는가. 범위가 넓어지거나 좋고 나쁨의 평가가 달라졌는가.
+- ok: 위에서 달라진 것이나 "없음"이 하나라도 있으면 false, 없으면 true.
+- problem: false면 무엇이 다른지와 원문의 바른 내용을 한 문장으로. true면 빈 문자열.
+"""
+
+def _check_pairs(pairs):
+    """[(원문, 문맥, 문장)]을 몇 개씩 묶어 뜻이 같은지 묻는다. {순번(0부터): 틀린 점}을 돌려준다."""
+    def ask(start):
+        batch = pairs[start:start + PAIR_BATCH]
+        prompt = _PAIR_GUIDE + "\n" + "\n\n".join(
+            f"<{i}>\n[원문] {src}\n" + (f"[문맥] {near}\n" if near else "") + f"[기사] {text}"
+            for i, (src, near, text) in enumerate(batch, 1)) + (
+            "\n\n[출력 JSON 형식] (이 JSON만 출력. 모든 짝을 번호 순서대로)\n"
+            '{"checks": [{"no": 1, "parts": [{"part": "", "support": ""}], "who": "", "sure": "", "scope": "", "ok": true, "problem": ""}]}')
+        got = _ask_checks(prompt, "pairs", len(batch))
+        return {start + n - 1: _ws_text(c.get("problem")) or "원문과 뜻이 다릅니다" for n, c in got.items() if c.get("ok") is not True}
+    out = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for found in pool.map(ask, range(0, len(pairs), PAIR_BATCH)):
+            out.update(found)
+    return out
+
+def _ask_checks(prompt, role, count):
+    """번호가 붙은 판정 목록을 받아 {번호: 판정}으로 돌려준다. 빠뜨린 번호가 있는 답은 '통과'로 보지 않고 다시 묻는다."""
+    for _ in range(3):
+        checks = _ask_json(prompt, role).get("checks")
+        got = {c["no"]: c for c in checks if isinstance(c, dict) and isinstance(c.get("no"), int)} if isinstance(checks, list) else {}
+        if all(n in got for n in range(1, count + 1)):
+            return {n: got[n] for n in range(1, count + 1)}
+    raise ValueError(f"사실 대조 응답에 빠진 문장이 있음 ({role})")
+
+def _check_whole(lines, source):
+    """상위 모델이 기사 전체를 원문 전체와 견준다. {문장 번호: 틀린 점}을 돌려준다."""
+    prompt = f"""너는 어린이 신문의 사실 확인 담당자야. [원문]을 어린이용으로 다시 쓴 [어린이 기사]의 문장을 하나씩 원문과 대조해, 사실이 달라진 문장을 찾아내.
+쉬운 말로 바꾸거나, 줄이거나, 덜 중요한 내용을 뺀 것은 괜찮아. 말투나 표현이 마음에 들지 않는다는 까닭으로 지적하지 마. 하지만 아래에 해당하면 틀린 문장이야.
+- 서로 다른 일을 한데 묶어, 한쪽에만 맞는 말을 양쪽에 다 맞는 것처럼 썼다 (누가 무엇을 했는지, 무엇이 무엇의 결과인지, 숫자가 무엇의 숫자인지 하나씩 확인)
+- 발표·주장·전망·계획·'아직 검증이 필요하다'는 단서를 빼고 이미 확인되거나 이루어진 사실처럼 썼다
+- 한 사람의 의견을 여러 사람의 의견처럼 썼다. 또는 다른 사람의 말로 바꿨다
+- 원문에 없는 까닭·결과·평가·배경을 덧붙였다. 나쁜 일을 좋은 성과처럼 쓰는 등 평가가 달라졌다
+- 숫자·날짜·이름·기관·범위가 원문과 다르다
+- (낱말 풀이) 뜻이 틀렸거나 이 기사에서 쓰인 뜻이 아니다. 원문에 없어도 뜻이 맞으면 괜찮다
+- (생각해 볼 질문) 기사와 다른 내용을 사실인 것처럼 깔고 묻는다
+
+[원문]
+제목: {source['title']}
+{source['content']}
+
+[어린이 기사]
+{_numbered(lines)}
+
+[출력 JSON 형식] (이 JSON만 출력. 모든 문장을 번호 순서대로 하나도 빠짐없이 넣을 것)
+{{"checks": [{{"no": 1, "quote": "근거가 되는 원문 구절을 글자 그대로. 근거가 없으면 빈 문자열", "ok": true, "problem": "틀린 점과 원문의 바른 내용. 맞으면 빈 문자열"}}]}}"""
+    got = _ask_checks(prompt, "check", len(lines))
+    return {n: _ws_text(c.get("problem")) or "원문과 다릅니다" for n, c in got.items() if c.get("ok") is not True}
+
+def find_fact_problems(data, source, unchanged=(), whole=True):
+    """(대조한 문장 목록, {문장 번호: [틀린 점]}). 규칙·짝 대조·전체 대조의 지적을 합친다.
+    unchanged(앞에서 통과한 글)는 짝 대조를 되풀이하지 않는다.
+    대조할 모델이 모두 막히면 QuotaExceededError가 그대로 나가 기사를 싣지 않는다."""
+    lines = _fact_lines(data)
+    sentences = split_source(source["content"])
+    problems, pairs, numbers = {}, [], []
+    for n, (place, text, src) in enumerate(lines, 1):
+        if place[0] not in _FACT_PLACES:
+            continue
+        found = _rule_problems(place, text, src, sentences, source)
+        if found:
+            problems[n] = found
+        elif text not in unchanged:
+            near = [i for i in (src[0] - 2, src[0] - 1, src[-1] + 1) if 1 <= i <= len(sentences) and i not in src]
+            pairs.append((" ".join(sentences[i - 1] for i in src), f"제목: {source['title']} / " + " ".join(sentences[i - 1] for i in near), text))
+            numbers.append(n)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        by_pair = pool.submit(_check_pairs, pairs)
+        by_whole = pool.submit(_check_whole, lines, source) if whole else None
+        for i, text in by_pair.result().items():
+            problems.setdefault(numbers[i], []).append(text)
+        for n, text in (by_whole.result() if by_whole else {}).items():
+            problems.setdefault(n, []).append(text)
+    return lines, problems
+
+def _fix_facts(lines, problems, source, spec):
+    """지적된 문장만 원문을 보고 고친다. {문장 번호: {"text", "src"}}로 돌려준다 (빈 글은 그 문장을 빼라는 뜻)."""
+    notes = "\n".join(f"{n}번: " + " / ".join(problems[n]) for n in sorted(problems))
+    rules = "\n".join(f"- {r}" for r in spec["level_rules"])
+    prompt = f"""너는 어린이 신문의 교열 기자야. 사실 확인에서 지적된 문장만 [원문]에 맞게 고쳐 줘.
+- 원문의 한 문장(많아야 붙어 있는 두세 문장)을 골라 쉬운 말로 옮겨 적는다고 생각하고 고친다. 그 원문 번호를 src에 적는다.
+- 원문의 단서(발표·주장·예상·검증 전·계획)와 말한 사람을 살려 쓴다. 원문에 없는 까닭·결과·평가를 넣지 않는다.
+- 앞뒤 문장과 자연스럽게 이어지고, 다른 문장에 이미 있는 말을 되풀이하지 않게 한다. 신문 문체(~다.)로 쓴다. 낱말 풀이는 뜻만 쓰고, 생각해 볼 질문은 질문으로 쓴다.
+- 원문으로 뒷받침할 수 없거나 다른 문장과 겹치면 text를 빈 문자열로 두어 뺀다 (제목과 한 줄 요약은 뺄 수 없다).
+{rules}
+
+[원문]
+{_numbered_source(source)}
+
+[어린이 기사]
+{_numbered(lines)}
+
+[지적된 점]
+{notes}
+
+[출력 JSON 형식] (이 JSON만 출력. 지적된 번호만 모두 넣을 것. text에는 번호나 '(1문단)' 같은 표시를 넣지 말 것)
+{{"fixes": [{{"no": 1, "text": "고친 글", "src": [3]}}]}}"""
+    fixes = _ask_json(prompt, role="write").get("fixes")
+    out = {}
+    for f in fixes if isinstance(fixes, list) else []:
+        if isinstance(f, dict) and f.get("no") in problems:
+            src = f.get("src") if isinstance(f.get("src"), list) else []
+            out[f["no"]] = {"text": _ws_text(f.get("text")), "src": sorted({x for x in src if isinstance(x, int)})}
+    return out
+
+def _apply_fixes(data, lines, fixes):
+    """문장 번호별로 고친 글을 끼워 넣은 새 기사를 돌려준다. 빈 글이면 그 자리를 뺀다."""
+    new = {lines[n - 1][0]: f for n, f in fixes.items()}
+    units = data["_units"]
+    out = {**data, "_units": {
+        "title": new[("title",)] if new.get(("title",), {}).get("text") else units["title"],
+        "lede": new[("lede",)] if new.get(("lede",), {}).get("text") else units["lede"],
+        "body": [[u for u in (new.get(("body", i, j), u) for j, u in enumerate(para)) if u["text"]]
+                 for i, para in enumerate(units["body"])]}}
+    vocab = []
+    for i, v in enumerate(data["vocabularies"]):
+        meaning = new[("vocab", i)]["text"] if ("vocab", i) in new else v["meaning"]
+        meaning = re.sub(r"^" + re.escape(v["word"]) + r"\s*:\s*", "", meaning)
+        if meaning:
+            vocab.append({"word": v["word"], "meaning": meaning})
+    out["vocabularies"] = vocab
+    if ("think",) in new:
+        out["think"] = new[("think",)]["text"]
+    if ("visual",) in new:
+        out["visual"] = None  # 그래프는 고쳐 쓰지 않고 뺀다
+    return _sync_text(out)
+
+def _clean_vocabularies(data):
+    """본문에 실제로 나오는 낱말의 풀이만 남긴다 (2026-12-31: 본문에 없는 '컨소시엄' 풀이가 실린 사례)."""
+    text = _loose(" ".join([data["title"], data["lede"]] + [b["p"] for b in data["body"]]))
+    out, seen = [], set()
+    for v in data.get("vocabularies") if isinstance(data.get("vocabularies"), list) else []:
+        word, meaning = (_ws_text(v.get("word")), _ws_text(v.get("meaning"))) if isinstance(v, dict) else ("", "")
+        key = _loose(re.sub(r"\(.*?\)", "", word))
+        if key and meaning and key in text and key not in seen:
+            seen.add(key)
+            out.append({"word": word, "meaning": meaning})
+    return out
+
+def verify_facts(data, source, spec):
+    """원문과 대조해 틀린 문장을 고친 기사를 돌려준다. 믿고 실을 수 없으면 None."""
+    data = {**data, "think": _ws_text(data.get("think"))}
+    passed = set()  # 앞에서 통과한 문장
+    for round_no in range(FACT_FIX_ROUNDS + 1):
+        data["vocabularies"] = _clean_vocabularies(data)
+        lines, problems = find_fact_problems(data, source, passed, whole=round_no < FACT_FIX_ROUNDS)
+        passed |= {text for n, (_place, text, _src) in enumerate(lines, 1) if n not in problems}
+        if not problems:
+            print(f"  ✅ 사실 대조 통과 ({round_no + 1}번째 대조, {len(lines)}곳): {data['title'][:30]}")
+            break
+        print("\n".join([f"  🔎 원문과 다른 곳 {len(problems)}/{len(lines)} ({round_no + 1}번째 대조): {data['title'][:30]}"]
+                        + [f"     {lines[n - 1][1][:60]} → {problems[n][0][:140]}" for n in sorted(problems)]))
+        if round_no < FACT_FIX_ROUNDS:
+            data = _apply_fixes(data, lines, _fix_facts(lines, problems, source, spec))
+            continue
+        # 고쳐도 통과하지 못한 문장은 뺀다
+        if any(lines[n - 1][0][0] in ("title", "lede") for n in problems):
+            print("  ❌ 제목이나 한 줄 요약이 원문과 맞지 않아 싣지 않습니다.")
+            return None
+        print(f"  ✂️ 확인되지 않은 {len(problems)}곳을 뺍니다.")
+        data = _apply_fixes(data, lines, {n: {"text": "", "src": []} for n in problems})
+    data["vocabularies"] = _clean_vocabularies(data)
+    data.pop("_units")
+    if not _meets_minimum_floor(data, spec["count"], spec["check"]):
+        print("  ❌ 틀린 문장을 빼고 나니 기사가 너무 짧거나 문단이 비어 싣지 않습니다.")
+        return None
+    if _is_off_topic(source["title"], " ".join([data["title"], data["lede"]] + [b["p"] for b in data["body"]])):
+        print("  ❌ 고친 기사가 원문 제목과 멀어져 싣지 않습니다.")
+        return None
+    return data
+
+def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, standards):
+    """기사 하나를 학년 수준에 맞게 다시 쓰고 원문과 대조한다. 실을 수 없으면 None
+    (그러면 run_pipeline이 예비 기사로 대신한다)."""
+    draft = _draft_article(article_data, theme_name, grade_text, grade_value)
+    article = draft and verify_facts(draft, article_data, GRADE_SPECS[grade_value])
+    if article:
+        article["standards"] = match_standards(article, standards, theme_name)
+    return article or None
+
+# ==========================================
 # 4-1. 문해력 학습지 (기사마다 문제 한 장)
 # ==========================================
 # 💡 만드는 방법 (2026-12-30):
 #  - 원문이 아니라 '발행한 어린이 기사'만 보고 문제를 낸다. 학생이 읽는 글이 그것이기 때문이다.
 #  - 문항을 넉넉히 받아 코드로 거르고(기사에 있는 낱말인지, 근거 문장이 실제로 있는지 등),
 #    정답을 뺀 문제를 AI에게 다시 풀게 해 답이 어긋나거나 답이 둘일 수 있는 문항을 뺀다.
-#    끝으로 간추린 글·모범 답안·뜻풀이가 맞는지 한 번 더 검토한다.
+#    끝으로 사실 대조에 쓰는 모델이 문제·정답·풀이·간추린 글을 모두 검수한다 (2026-12-31: 전에는 OX와
+#    객관식을 검수하지 않아, 답은 맞지만 풀이가 틀리거나 오답이 터무니없는 문제가 실렸다).
 #  - 기사를 먼저 발행한 뒤에 만들어 덧붙인다. 학습지를 못 만들어도 신문은 그대로 나가고,
 #    다음 확인 실행이 빠진 학습지만 채운다.
 WORKSHEET_MAX_ATTEMPTS = 3
@@ -1630,14 +1908,15 @@ def _worksheet_prompt(article, paragraphs, spec, grade_text):
     - 정답은 반드시 위 기사 본문만 읽고 알 수 있어야 한다. 기사에 없는 지식이 필요하거나 기사에 없는 사실·숫자를 담은 문제는 금지.
     - 정답은 하나로 분명해야 한다. 읽는 사람에 따라 답이 갈리는 문제는 금지.
     - ox·choice·short는 서로 다른 사실을 묻는다. 한 문제의 문장이나 보기가 다른 문제의 답을 알려 주면 안 된다.
+    - 기사에 있는 단서('발표했다', '검증이 필요하다', '계획이다', 누구의 말인지)를 문제·답·풀이에서도 빼지 않는다. 줄여 쓰다가 가리키는 대상이나 뜻이 달라지면 안 된다.
     - {spec['level']}
     - evidence에는 정답의 근거가 되는 본문 문장을 처음부터 끝까지 한 글자도 바꾸지 말고 그대로 옮긴다. (제목·한 줄 요약에서 옮기지 말 것)
 
     [문항별 규칙]
     1. words ({spec['words'] + 2}개): 뜻을 알아 두면 좋은 낱말. 본문에 적힌 모양 그대로의 명사로, 띄어쓰기 없는 한글 2~8자여야 한다. 사람·기관·장소 이름은 금지. meaning은 표준국어대사전의 뜻 가운데 이 기사에서 쓰인 뜻을 골라 정확하고 쉽게 풀어 쓰고(10~45자, 명사로 끝맺기), 그 낱말 자체를 넣지 않는다. 뜻을 정확히 모르는 낱말은 고르지 않는다.
     2. ox ({spec['ox'] + 2}개): 기사 내용과 맞으면 "O", 틀리면 "X"인 평서문('~다.'). O와 X를 비슷한 수로 섞는다. X 문장은 기사의 사실 하나(누가·언제·무엇을·까닭·결과)를 분명히 다르게 바꾼 것이어야 하며, 기사에 안 나온 내용을 X로 내지 않는다. '모두·절대·만'처럼 눈치로 맞힐 수 있는 말은 쓰지 않는다. fix에는 X 문장을 바르게 고친 문장을 쓰고, O이면 빈 문자열로 둔다.
-    3. choice ({spec['choice'] + 1}개): {spec['choice_kinds']}. question은 '~은 무엇인가요?'처럼 알맞은 것을 고르게 묻는다('알맞지 않은 것', '볼 수 없는 것'처럼 아닌 것을 고르는 문제 금지). 문제마다 서로 다른 내용을 묻는다. answer는 정답 보기, wrong은 기사 내용과 분명히 어긋나는 오답 보기 3개. 네 보기는 길이와 말투를 비슷하게 맞춘다. why에는 정답인 까닭을 한 문장으로 쓴다.
-    4. summary: 기사 전체를 2~3문장으로 간추린 글. 먼저 누가 무엇을 왜 했는지 빠진 말 없이 드러나는 자연스러운 글을 쓴 다음('이 기사는 ~'처럼 기사를 소개하는 문장은 쓰지 말 것), 그 안에서 서로 다른 핵심 명사 {spec['blanks'] + 3}개를 골라 [[낱말]]처럼 겹대괄호로 감싼다(이 중 {spec['blanks']}개가 빈칸이 된다). 낱말은 기사에 적힌 모양 그대로 조사를 빼고 감싸며(두 낱말을 붙여 새 낱말을 만들지 말 것), 글에 한 번만 나오는 말을 고른다. 'A와 B'처럼 나란히 놓여 서로 바꿔 넣어도 되는 두 낱말은 하나만 고른다.
+    3. choice ({spec['choice'] + 1}개): {spec['choice_kinds']}. question은 '~은 무엇인가요?'처럼 알맞은 것을 고르게 묻는다('알맞지 않은 것', '볼 수 없는 것'처럼 아닌 것을 고르는 문제 금지). 문제마다 서로 다른 내용을 묻는다. answer는 정답 보기, wrong은 오답 보기 3개로, 기사에 나온 다른 사람·일·까닭을 섞거나 살짝 바꿔 기사를 읽지 않은 사람에게는 그럴듯해 보이지만 기사와는 분명히 어긋나게 쓴다. 상식만으로 지울 수 있는 터무니없는 보기, '모든·전혀·절대·더 이상'이 든 보기는 금지. 네 보기는 길이와 말투를 비슷하게 맞춘다. why에는 정답인 까닭을 기사 내용으로 한 문장에 쓴다('2문단에서'처럼 문단·문장 번호는 쓰지 않는다).
+    4. summary: 기사 전체를 2~3문장으로 간추린 글. 먼저 누가 무엇을 왜 했는지 빠진 말 없이 드러나는 자연스러운 글을 쓴 다음('이 기사는 ~'처럼 기사를 소개하는 문장은 쓰지 말 것), 그 안에서 서로 다른 핵심 명사 {spec['blanks'] + 3}개를 골라 [[낱말]]처럼 겹대괄호로 감싼다(이 중 {spec['blanks']}개가 빈칸이 된다). 낱말은 기사에 적힌 모양 그대로 조사를 빼고 감싸며(두 낱말을 붙여 새 낱말을 만들거나, '나비에·스토크스 방정식'·'인공지능 과학자' 같은 이름의 일부만 떼어 감싸지 말 것), 글에 한 번만 나오는 말을 고른다. 'A와 B'처럼 나란히 놓여 서로 바꿔 넣어도 되는 두 낱말은 하나만 고른다.
     5. short: 기사 내용을 바탕으로 까닭(왜)이나 방법·과정(어떻게)을 묻는 서술형 1개. 수·날짜·이름처럼 한 낱말로 답할 수 있는 것은 묻지 않는다. question은 choice와 다른 내용을 묻는다. sample은 기사에 근거한 모범 답안 1~2문장('~습니다' 또는 '~때문입니다').
     6. think_sample: 다음 질문에 {grade_text} 학생이 쓸 만한 예시 답안 2문장. 질문: "{article.get('think') or '이 기사를 읽고 어떤 생각이 들었나요?'}"
 
@@ -1688,6 +1967,8 @@ def _check_summary(text, article_text, spec):
             problems.append(f"summary 빈칸 '{a}'은(는) 기사에 그대로 있는 띄어쓰기 없는 낱말이 아닙니다")
         if _loose(a) in visible:
             problems.append(f"summary 빈칸 '{a}'이(가) 간추린 글의 다른 자리에 또 나와 답이 드러납니다")
+        if re.search(r"[·ㆍ]\s?" + re.escape(a) + "|" + re.escape(a) + r"\s?[·ㆍ]", article_text + text.replace("[[", "").replace("]]", "")):
+            problems.append(f"summary 빈칸 '{a}'은(는) 가운뎃점으로 이어진 이름의 일부입니다")
     if any(a != b and a in b for a in answers for b in answers) or len(set(answers)) != len(answers):
         problems.append("summary 빈칸 낱말끼리 서로 겹칩니다")
     gaps = _BLANK_RE.sub("\0", text).split("\0")[1:-1]
@@ -1697,6 +1978,13 @@ def _check_summary(text, article_text, spec):
     if extra:
         problems.append(f"summary에 기사에 없는 숫자가 있습니다: {', '.join(sorted(extra))}")
     return problems
+
+# 읽지 않아도 지울 수 있는 오답에 흔한 말 ("전 세계의 모든 물리학자가 연구를 그만두었다")
+_EXTREME_RE = re.compile(r"모든|모두|전혀|절대|영원|아무도|아무것도|더 이상|오직")
+
+def _clean_why(text):
+    """풀이에서 AI가 자주 틀리는 '기사 2문장에서' 같은 자리 표시를 뺀다 (문단 번호는 화면이 따로 붙인다)."""
+    return re.sub(r"(?:기사(?:의)?\s*)?(?:\d+|첫|두|세|네)\s*(?:번째\s*)?(?:문장|문단)(에서는|에서|에는|에|의|은|는)", r"기사\1", text)
 
 def _clean_worksheet(data, article, paragraphs, spec):
     """규칙에 맞는 문항만 남긴다. (남은 문항, 문제점 목록)을 돌려준다. 못 쓰는 summary·short는 None."""
@@ -1720,9 +2008,9 @@ def _clean_worksheet(data, article, paragraphs, spec):
         question, answer = _ws_text(q.get("question")), _ws_text(q.get("answer")).upper()
         fix = _ws_text(q.get("fix")) if answer == "X" else ""
         para = _find_paragraph(q.get("evidence"), paragraphs)
-        if question and para and (answer == "O" or (answer == "X" and fix and _loose(fix) != _loose(question))):
+        if question.endswith("다.") and para and (answer == "O" or (answer == "X" and fix and _loose(fix) != _loose(question))):
             if _numbers_in(fix or question) <= numbers:  # O 문장과 고친 문장에는 기사 속 숫자만
-                ox.append({"question": question, "answer": answer, "fix": fix, "para": para})
+                ox.append({"question": question, "answer": answer, "fix": fix, "para": para, "ev": _loose(q.get("evidence"))})
 
     choice = []
     for q in _ws_items(data, "choice"):
@@ -1733,10 +2021,11 @@ def _clean_worksheet(data, article, paragraphs, spec):
         # 중심 내용을 묻는 문제는 근거가 글 전체이므로 문단이 정해지지 않아도 된다
         if (question and (para or _MAIN_IDEA_RE.search(question)) and len(options) == 4 and all(options)
                 and len({_loose(o) for o in options}) == 4 and _numbers_in(answer) <= numbers
+                and not any(_EXTREME_RE.search(w) for w in wrong[:3])
                 and not re.search(r"않은|않는|아닌|없는|틀린|잘못", question)):
             random.shuffle(options)
             choice.append({"question": question, "options": options, "answer": options.index(answer) + 1,
-                           "why": _ws_text(q.get("why")), "para": 0 if _MAIN_IDEA_RE.search(question) else para})
+                           "why": _clean_why(_ws_text(q.get("why"))), "para": 0 if _MAIN_IDEA_RE.search(question) else para})
 
     short = data.get("short") if isinstance(data.get("short"), dict) else {}
     short = {"question": _ws_text(short.get("question")), "sample": _ws_text(short.get("sample")),
@@ -1766,9 +2055,13 @@ def _merge_worksheet(kept, new):
         seen = {_loose(q[name]) for q in merged[key]}
         merged[key] += [q for q in new[key] if _loose(q[name]) not in seen]
     # 같은 것을 두 번 묻지 않게 한다 (거의 같은 OX 문장은 하나만, 중심 내용 문제는 하나만, 정답이 같은 문제도 하나만)
+    # OX는 바르게 고친 문장끼리 견준다. X 문장만 보면 '풀렸던'과 '풀리지 않았던'처럼 서로 답을 알려 주는 짝을 놓친다
     ox = []
     for q in merged["ox"]:
-        if not any(_titles_similar(q["question"], o["question"]) for o in ox):
+        fact = q["fix"] or q["question"]
+        if not any(q["ev"] == o["ev"] or _titles_similar(q["question"], o["question"])
+                   or max(_overlap(fact, [o["fix"] or o["question"]]), _overlap(o["fix"] or o["question"], [fact])) > 0.6
+                   for o in ox):
             ox.append(q)
     merged["ox"] = ox
     choice, seen = [], set()
@@ -1815,19 +2108,8 @@ def _shortage(sheet, spec):
     if not _pick_ox(sheet["ox"], spec["ox"]):
         out.append("ox에서 근거와 정답이 분명한 문장이 모자랍니다(evidence는 본문 문장 그대로, O와 X 섞기)")
     if len(sheet["choice"]) < spec["choice"]:
-        out.append("choice에서 근거가 있고 정답이 하나뿐인 문제가 모자랍니다(오답은 기사와 분명히 어긋나야 함)")
+        out.append("choice에서 근거가 있고 정답이 하나뿐인 문제가 모자랍니다(오답은 기사에 나온 내용을 바꾼 그럴듯한 것, 기사와는 분명히 어긋나야 함)")
     return out
-
-def _ask_worksheet_json(prompt):
-    """Gemini에 물어 JSON 객체 하나를 받는다."""
-    response = call_gemini(prompt, config=types.GenerateContentConfig(
-        response_mime_type="application/json", max_output_tokens=8192))
-    data = _parse_json(response.text)
-    if isinstance(data, list) and len(data) == 1:  # 가끔 객체를 배열로 한 겹 싸서 준다
-        data = data[0]
-    if not isinstance(data, dict):
-        raise ValueError(f"응답이 JSON 객체가 아님: {str(data)[:120]}")
-    return data
 
 def _solve_worksheet(sheet, article, paragraphs):
     """정답을 뺀 문제를 AI에게 다시 풀게 해, 답이 어긋나는 문항을 sheet에서 뺀다. 문제점 목록을 돌려준다."""
@@ -1850,7 +2132,7 @@ def _solve_worksheet(sheet, article, paragraphs):
         '{"words": ["1번 낱말"], "ox": ["O"], '
         '"choice": [{"pick": 1, "also": [정답이라고 볼 수도 있는 다른 보기 번호. 없으면 빈 배열]}], '
         '"blanks": ["1번 빈칸 낱말"]}')
-    solved = _ask_worksheet_json(prompt)
+    solved = _ask_json(prompt, role="simple")
 
     def answers(key):
         value = solved.get(key)
@@ -1874,33 +2156,75 @@ def _solve_worksheet(sheet, article, paragraphs):
                 "빈칸마다 들어갈 말이 하나로 정해지게 하세요"]
     return []
 
+def _check_worksheet_pairs(sheet, article, paragraphs):
+    """문제의 바른 문장·정답·모범 답안·간추린 글이 근거 문단과 같은 뜻인지 짝 대조한다. 틀린 것을 sheet에서 뺀다."""
+    whole = " ".join(paragraphs)
+    base = lambda para: paragraphs[para - 1] if para else whole
+    items = [("ox", q, base(q["para"]), q["fix"] or q["question"]) for q in sheet["ox"] if q["answer"] == "O" or q["fix"]]
+    items += [("choice", q, base(q["para"]), f"'{q['question']}'의 답은 '{q['options'][q['answer'] - 1]}'이다. {q['why']}") for q in sheet["choice"]]
+    items.append(("short", None, base(sheet["short"]["para"]), f"'{sheet['short']['question']}'의 답: {sheet['short']['sample']}"))
+    items.append(("summary", None, whole, _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"])))
+    found = _check_pairs([(src, f"제목: {article['title']}", text) for _key, _q, src, text in items])
+    problems = []
+    for n, text in found.items():
+        key, q, _src, statement = items[n]
+        print(f"  🧪 기사와 뜻이 달라 뺍니다 ({key}): {statement[:60]} — {text[:120]}")
+        if q is None:
+            sheet[key] = None
+            problems.append(f"{key}: {text[:200]}")
+        else:
+            sheet[key] = [x for x in sheet[key] if x is not q]
+    return problems
+
 def _review_worksheet(sheet, article, paragraphs):
-    """간추린 글·모범 답안·뜻풀이가 맞는지 살펴 틀린 것을 sheet에서 뺀다. 문제점 목록을 돌려준다.
+    """문제·정답·풀이·간추린 글·모범 답안·뜻풀이를 기사와 대조해 틀린 것을 sheet에서 뺀다. 문제점 목록을 돌려준다.
     정답이 드러나는 내용이라 _solve_worksheet와 한 번에 묻지 않는다."""
+    ox = "\n".join(f"{i}. [{q['answer']}] {q['question']}" + (f" → 바른 문장: {q['fix']}" if q["fix"] else "")
+                   for i, q in enumerate(sheet["ox"], 1))
+    choice = "\n".join(
+        f"{i}. {q['question']} 정답: {q['options'][q['answer'] - 1]} / 오답: "
+        + " | ".join(o for n, o in enumerate(q["options"], 1) if n != q["answer"]) + f" / 풀이: {q['why']}"
+        for i, q in enumerate(sheet["choice"], 1))
     prompt = (
-        "너는 초등 국어 학습지를 검수하는 교사야. 아래 기사로 만든 자료에 분명히 틀린 곳이 있는지 살펴봐. "
-        "더 좋은 표현을 권하는 것이 아니라, 틀린 것만 지적해.\n\n"
+        "너는 초등 국어 학습지를 검수하는 교사야. 아래 기사로 만든 자료를 하나씩 기사와 대조해 틀린 곳을 찾아. "
+        "더 좋은 표현을 권하는 것이 아니라, 아래 기준에 어긋나는 것만 지적해.\n"
+        "- 정답·바른 문장·풀이가 기사 내용과 다르다. 숫자나 말한 사람, 까닭을 엉뚱한 것에 붙였다. "
+        "'발표했다·계획이다·검증이 필요하다' 같은 단서가 빠져 이미 확정된 사실처럼 되었다.\n"
+        "- 줄여 쓰면서 가리키는 대상이나 뜻이 달라졌다 (예: '인공지능 과학자를 만든다' → '과학자를 만든다').\n"
+        "- 객관식 오답이 기사로 보아 맞을 수도 있다. 또는 기사를 읽지 않아도 지울 수 있을 만큼 터무니없다.\n\n"
         f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) +
+        f"\n\n[OX]\n{ox}\n\n[객관식]\n{choice}" +
         "\n\n[간추린 글]\n" + _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"]) +
         f"\n\n[서술형]\n질문: {sheet['short']['question']}\n모범 답안: {sheet['short']['sample']}"
         "\n\n[낱말 뜻풀이]\n" + "\n".join(f"{i}. {w['word']}: {w['meaning']}" for i, w in enumerate(sheet["words"], 1)) +
+        f"\n\n[예시 답안]\n{sheet['thinkSample']}"
         "\n\n[출력 JSON 형식] (이 JSON만 출력)\n"
-        '{"summaryError": "기사와 어긋나거나 빠진 말이 있어 뜻이 통하지 않는 점. 없으면 빈 문자열", '
+        '{"wrongOx": [{"no": 틀린 OX의 번호, "problem": "틀린 점"}], '
+        '"wrongChoice": [{"no": 틀린 객관식의 번호, "problem": "틀린 점"}], '
+        '"summaryError": "기사와 어긋나거나 빠진 말이 있어 뜻이 달라진 점. 없으면 빈 문자열", '
         '"shortError": "기사와 어긋나거나 질문에 맞지 않는 점. 없으면 빈 문자열", '
-        '"wrongMeanings": [국어사전의 뜻과 다르거나 이 기사에서 쓰인 뜻이 아닌 뜻풀이의 번호. 없으면 빈 배열]}')
-    review = _ask_worksheet_json(prompt)
+        '"wrongMeanings": [{"no": 국어사전의 뜻과 다르거나 이 기사에서 쓰인 뜻이 아닌 뜻풀이의 번호, "problem": "틀린 점"}], '
+        '"sample": "예시 답안의 맞춤법과 문법을 바로잡은 글. 고칠 것이 없으면 그대로"}')
+    review = _ask_json(prompt, role="check")
     problems = []
     for key, name in (("summary", "summaryError"), ("short", "shortError")):
         error = _ws_text(review.get(name))
         if error:
             problems.append(f"{key}: {error[:200]}")
             sheet[key] = None
-    wrong = review.get("wrongMeanings")
-    wrong = {str(x) for x in wrong} if isinstance(wrong, list) else set()
-    for i, w in enumerate(list(sheet["words"]), 1):
-        if str(i) in wrong:
-            print(f"  🧪 뜻풀이가 정확하지 않아 뺍니다: {w['word']} — {w['meaning']}")
-            sheet["words"].remove(w)
+    for key, name in (("ox", "wrongOx"), ("choice", "wrongChoice"), ("words", "wrongMeanings")):
+        found = review.get(name)
+        wrong = {str(x.get("no")): _ws_text(x.get("problem")) for x in found if isinstance(x, dict)} if isinstance(found, list) else {}
+        kept = []
+        for i, q in enumerate(sheet[key], 1):
+            if str(i) in wrong:
+                print(f"  🧪 검수에서 뺍니다 ({key}): {q.get('question') or q.get('word')} — {wrong[str(i)][:120]}")
+            else:
+                kept.append(q)
+        sheet[key] = kept
+    sample = _ws_text(review.get("sample"))
+    if sample and _overlap(sample, [sheet["thinkSample"]]) > 0.6:  # 교정만 받아들이고, 다시 쓴 글은 쓰지 않는다
+        sheet["thinkSample"] = sample
     return problems
 
 def make_worksheet(article):
@@ -1914,7 +2238,7 @@ def make_worksheet(article):
     kept = {}  # 지금까지의 시도에서 통과한 문항
     for attempt in range(1, WORKSHEET_MAX_ATTEMPTS + 1):
         try:
-            data = _ask_worksheet_json(prompt + feedback)
+            data = _ask_json(prompt + feedback, role="write")
             fresh, problems = _clean_worksheet(data, article, paragraphs, spec)
             sheet = kept = _merge_worksheet(kept, fresh)
             if sheet["summary"] and sheet["short"]:
@@ -1923,6 +2247,8 @@ def make_worksheet(article):
                 problems += _shortage(sheet, spec)
             if not problems:
                 problems = _solve_worksheet(sheet, article, paragraphs) + _shortage(sheet, spec)
+            if not problems:
+                problems = _check_worksheet_pairs(sheet, article, paragraphs) + _shortage(sheet, spec)
             if not problems:
                 problems = _review_worksheet(sheet, article, paragraphs) + _shortage(sheet, spec)
         except QuotaExceededError:
@@ -1939,7 +2265,7 @@ def make_worksheet(article):
                 not _MAIN_IDEA_RE.search(q["question"]),
                 _overlap(q["options"][q["answer"] - 1], [short_text])))[:spec["choice"]]
             asked = [short_text] + [_choice_text(q) for q in sheet["choice"]]
-            sheet["ox"] = _pick_ox(sheet["ox"], spec["ox"], asked)
+            sheet["ox"] = [{k: v for k, v in q.items() if k != "ev"} for q in _pick_ox(sheet["ox"], spec["ox"], asked)]
             sheet["think"] = _ws_text(article.get("think"))
             # 보기 상자의 낱말 순서 (정답 순서가 드러나지 않게 가나다순)
             sheet["wordBank"] = sorted(w["word"] for w in sheet["words"])
@@ -1952,20 +2278,21 @@ def make_worksheet(article):
 def add_worksheets(date_str, articles):
     """학습지가 없는 기사에 학습지를 만들어 저장한다.
     기사는 이미 발행된 뒤이므로 여기서 생긴 오류는 신문 발행을 실패로 만들지 않는다."""
-    for art in articles:
-        if art.get("worksheet"):
-            continue
-        print(f"\n📝 학습지 만드는 중 ({art.get('grade')}): {str(art.get('title'))[:30]}...")
-        try:
-            sheet = make_worksheet(art)
-            if sheet:
-                art["worksheet"] = sheet
-                db.collection('daily_briefings').document(date_str).update({"articles": articles})
-        except QuotaExceededError as e:
-            print(f"  ⛔ 무료 쿼터 보호로 학습지 만들기를 멈춥니다: {e}")
-            break
-        except Exception as e:
-            print(f"  ⚠️ 학습지를 저장하지 못했습니다: {type(e).__name__}: {str(e)[:150]}")
+    todo = [a for a in articles if not a.get("worksheet")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [(art, pool.submit(make_worksheet, art)) for art in todo]
+        for art, job in jobs:
+            name = f"({art.get('grade')}) {str(art.get('title'))[:30]}"
+            try:
+                sheet = job.result()
+                if sheet:
+                    art["worksheet"] = sheet
+                    db.collection('daily_briefings').document(date_str).update({"articles": articles})
+                print(f"📝 학습지 {'완성' if sheet else '실패'}: {name}")
+            except QuotaExceededError as e:
+                print(f"  ⛔ 무료 쿼터 보호로 학습지를 만들지 못했습니다: {name}: {e}")
+            except Exception as e:
+                print(f"  ⚠️ 학습지를 저장하지 못했습니다: {name}: {type(e).__name__}: {str(e)[:150]}")
     lack = sum(1 for a in articles if not a.get("worksheet"))
     if lack:
         print(f"::warning::{date_str} 신문에 학습지가 없는 기사가 {lack}개 있습니다 — 다음 실행에서 채웁니다.")
@@ -2005,8 +2332,6 @@ def _already_used(raw_art, articles, grade_value):
 def main():
     init_services()
     print("📰 어린이 헤드라인 뉴스 AI 자동 생성 스크립트 시작...")
-    print(f"🧠 사용 모델: {MODEL_CANDIDATES[_model_index]} "
-          f"(후보 {len(MODEL_CANDIDATES)}개, 쿼터·모델 오류 시 순서대로 전환)")
 
     kst = pytz.timezone('Asia/Seoul')
     today_str = datetime.datetime.now(kst).strftime("%Y-%m-%d")
@@ -2026,6 +2351,7 @@ def main():
             else:
                 print(f"📝 {today_str} 신문은 다 있고 학습지가 빠져 있어 채웁니다.")
                 add_worksheets(today_str, published)
+                print(f"📊 이번 실행 Gemini 호출: {_gemini_call_count}회, 모델별 성공: {_model_usage}")
             return
         if published:
             print(f"🧩 {today_str} 신문에 모자란 기사가 있어 채웁니다: {missing}")
@@ -2043,7 +2369,7 @@ def main():
         publish(today_str, articles)
     # 학습지는 기사를 발행한 뒤에 만든다 (실패해도 기사는 이미 나가 있다)
     add_worksheets(today_str, articles)
-    print(f"📊 이번 실행 Gemini 호출 횟수: {_gemini_call_count}회 (상한 {MAX_GEMINI_CALLS}회)")
+    print(f"📊 이번 실행 Gemini 호출: {_gemini_call_count}회 (상한 {MAX_GEMINI_CALLS}회), 모델별 성공: {_model_usage}")
 
     missing = _missing_by_grade(articles)
     if missing:
@@ -2088,10 +2414,11 @@ def run_pipeline(today_str, articles):
     filtered_candidates = drop_duplicates(filtered_candidates, min_keep=2)  # 원문 URL 기준 재확인
     print(f"✅ 원문 본문 확보: {fulltext_count}개 / 시도 {tried}개")
 
-    # 원문을 확보한 기사가 충분하면 그중에서만 고른다 (제목뿐인 기사는 내용을 지어내기 쉽다)
-    with_text = [a for a in filtered_candidates if a.get("content")]
-    if len(with_text) >= ARTICLES_PER_GRADE + 1:
-        filtered_candidates = with_text
+    # 원문을 확보한 기사 중에서만 고른다. 제목·요약뿐인 기사는 사실을 대조할 수 없으므로 싣지 않는다 (2026-12-31)
+    filtered_candidates = [a for a in filtered_candidates if a.get("content")]
+    if not filtered_candidates:
+        print("⚠️ 원문을 확보한 기사가 없어 기사를 만들지 않습니다.")
+        return
 
     print("🧠 AI가 초등학생 교육 가치 기준으로 최종 기사를 선정 중...")
     ranked = select_best_articles_for_kids(filtered_candidates, theme_name)
@@ -2102,21 +2429,26 @@ def run_pipeline(today_str, articles):
             break
         kind = "예비" if i >= ARTICLES_PER_GRADE else "선정"
         print(f"\n▶️ [{kind} {i+1}/{len(ranked)}] 원문: {raw_art['title'][:30]}...")
-        for grade in GRADES:
-            if grade["value"] not in missing or _already_used(raw_art, articles, grade["value"]):
-                continue
-            print(f"  🤖 {grade['text']} 수준으로 팩트 기반 변환 중...")
-            try:
-                article = rewrite_article_for_kids(
-                    raw_art, theme_name, grade['text'], grade['value'], standards)
-            except QuotaExceededError:
-                raise
-            except Exception as e:
-                # 예상 못 한 응답 하나 때문에 이미 완성한 기사까지 잃지 않도록 예비 기사로 넘어간다
-                print(f"  ⚠️ 기사 처리 중 오류로 건너뜁니다: {type(e).__name__}: {str(e)[:150]}")
-                article = None
-            if article:
-                articles.append(article)
+        grades = [g for g in GRADES if g["value"] in missing and not _already_used(raw_art, articles, g["value"])]
+        quota_error = None
+        with ThreadPoolExecutor(max_workers=2) as pool:  # 두 학년 기사를 함께 만든다
+            jobs = [(g, pool.submit(rewrite_article_for_kids, raw_art, theme_name, g["text"], g["value"], standards))
+                    for g in grades]
+            for grade, job in jobs:
+                try:
+                    article = job.result()
+                except QuotaExceededError as e:
+                    quota_error = e
+                    continue
+                except Exception as e:
+                    # 예상 못 한 응답 하나 때문에 이미 완성한 기사까지 잃지 않도록 예비 기사로 넘어간다
+                    print(f"  ⚠️ 기사 처리 중 오류로 건너뜁니다 ({grade['text']}): {type(e).__name__}: {str(e)[:150]}")
+                    continue
+                if article:
+                    articles.append(article)
+                print(f"  {'📰 완성' if article else '↪️ 예비 기사로 넘김'} ({grade['text']})")
+        if quota_error:
+            raise quota_error
 
 if __name__ == "__main__":
     main()
