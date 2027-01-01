@@ -35,7 +35,7 @@ from google.genai import types
 #  - 원문 본문 수집은 일반 HTTP라 API 비용이 없고, 프롬프트에 넣는
 #    본문 길이를 잘라 입력 토큰 증가도 제한한다.
 #  - 모델은 1-1절의 역할별 후보 목록을 순서대로 쓴다.
-MAX_GEMINI_CALLS = 180  # 2026-12-31: 32→180 (사실 대조 추가. 대부분 하루 500회인 lite 모델이 맡는다)
+MAX_GEMINI_CALLS = 260  # 2026-12-31: 32→180 (사실 대조 추가. 대부분 하루 500회인 lite 모델이 맡는다), 2027-01-01: →260 (마지막 대조 추가)
 POLISH_MIN_REMAINING = 80  # 남은 호출이 이보다 적으면 분량 보강을 하지 않는다 (다른 기사 작성이 먼저)
 EXTENDED_MAX_ATTEMPTS = 4  # 2026-11-21: 문단 수 부족(빈 문단 등)으로만 탈락한 판의 시도 상한 (기본 2회 → 4회; 실행 #128 5~6학년판 누락 사례)
 _gemini_call_count = 0
@@ -1437,6 +1437,8 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
        - '발표했다, 주장했다, 예상했다, 아직 검증이 필요하다, 추진할 계획이다' 같은 단서를 빼지 않는다. 확인되지 않은 일이나 앞으로의 계획을 이미 이루어진 일처럼 쓰지 않는다.
        - 누가 한 말인지 바꾸지 않는다. 한 사람의 의견을 '전문가들은', '과학자들은'처럼 여러 사람의 의견으로 넓히지 않는다.
        - 서로 다른 일을 한 문장에 묶어 원인과 결과처럼, 또는 같은 일처럼 보이게 하지 않는다. 숫자는 그것이 무엇의 숫자인지 함께 쓰고, 전체의 숫자를 일부의 숫자처럼 쓰지 않는다.
+       - 언제부터·누구에게·최대·이하·신청하면·시범으로 같은 조건을 빼지 않는다. 조건을 빼면 늘, 누구나 그런 것처럼 읽힌다. (원문 '명절에는 구매액 일부를 상품권으로 돌려준다' → '물건을 사면 돈을 돌려준다'는 틀림)
+       - 쉬운 말로 바꿀 때 뜻이나 세기를 바꾸지 않는다. ('부당 광고' → '불법 광고'는 틀림, '옳지 않은 광고'는 맞음 / '기간 단축을 지원한다' → '기간을 줄인다'는 틀림, '줄이도록 돕는다'는 맞음)
        - 줄여 쓰다가 뜻이 달라질 것 같으면 그 내용은 아예 빼는 것이 낫다.
     2. 문체: 실제 신문 기사와 같은 객관적인 평어체(~다., ~밝혔다, ~전망이다 등) 사용. 대화체나 존댓말 금지.
     3. 분량 및 구조: body는 반드시 {target_count}개의 문단으로 구성하며, 문단의 역할은 순서대로 [{roles_text}] 이다. {sentences_rule}으로 작성할 것. body를 비워두거나 문단 개수를 어기는 것은 절대 금지. 특히, 첫 번째 문단(body[0])은 반드시 '누가, 언제, 어디서, 무엇을, 어떻게, 왜(육하원칙)' 했는지가 명확하게 드러나는 핵심 요약(리드문)으로 작성할 것.
@@ -1604,6 +1606,7 @@ def _draft_article(article_data, theme_name, grade_text, grade_value, max_retrie
 #  3) 전체 대조: 상위 모델이 원문 전체와 견주어 빠진 맥락, 달라진 평가를 본다.
 #  지적된 문장만 고쳐 쓴 뒤 다시 대조한다 (최대 FACT_FIX_ROUNDS번). 그래도 남은 문장은 본문에서 빼고,
 #  제목·한 줄 요약이 남거나 너무 짧아지면 그 기사는 싣지 않는다. 대조할 모델이 모두 막혀도 싣지 않는다.
+#  4) 마지막 대조 (2027-01-01): 두 학년판을 다 쓴 뒤, 서로에게서 나온 잘못을 나누어 상위 모델이 한 번 더 본다 (final_check).
 FACT_FIX_ROUNDS = 2
 
 def _ask_json(prompt, role, key=None):
@@ -1649,7 +1652,106 @@ _CROWD_RE = re.compile(r"(?:과학자|전문가|연구자|연구원|학자|교�
 _UNSURE_RE = re.compile(r"추가 검증|검증이 필요|검증과 정리|의혹|추정|잠정|미확인|확인되지 않")
 _UNSURE_KEPT_RE = re.compile(r"검증|의혹|추정|잠정|미확인|확인되지|확인이 필요|발표했|주장|아직")
 
-def _rule_problems(place, text, src, sentences, source):
+# 원문에 없는 까닭 · 원문보다 센 말 · 빠진 조건 (2027-01-01)
+#  1-1 발행분에서 "실생활에서 도움을 받을 수 있도록"이라는 없는 까닭, '부당 광고' → '불법 광고', '명절에는'이 빠진
+#  환급 안내가 AI 대조를 모두 통과했다. AI는 같은 잘못을 어떤 때는 찾고 어떤 때는 놓치므로, 낱말로 알 수 있는 것은
+#  코드로 본다. 최근 11일치 506문장에 돌려 20번 안쪽으로 걸렸고 대부분 실제 잘못이었다.
+_WHY_RE = re.compile(r"[가-힣]+(?:도록|려고|고자)(?=[\s,])|[가-힣]+(?:기|을|를) 위해(?!서는)서?|때문|덕분|탓에|까닭|이유")
+_WHY_SOURCE_RE = re.compile(
+    r"위해|위하|위한|도록|때문|덕분|려고|려는|고자|탓|까닭|이유|목적|취지|차원|배경|원인|따라|따른|의해|인해|인한|"
+    r"으로써|대비|비롯|계기|돕기|영향|바탕|만큼|므로")
+# (기사에 쓴 센 말, 원문에 이 가운데 하나라도 있으면 괜찮은 말)
+_LOADED_WORDS = [
+    ("불법", r"불법|위법|무허가|무단|밀수|밀렵"),
+    ("거짓", r"거짓|허위|가짜|위조|사칭|속[이여였]|기만|조작"),
+    ("가짜", r"거짓|허위|가짜|위조|사칭|모조|조작|딥페이크"),
+    ("최초", r"최초|처음|첫|사상"),
+    ("유일", r"유일|하나뿐|단 하나"),
+    ("최고", r"최고|가장|1위|최상|으뜸|최대|정상"),
+    ("최악", r"최악|가장"),
+    ("반드시", r"반드시|의무|필수|해야|꼭|필요"),
+    ("크게", r"크게|큰|대폭|급[증감등락]|폭[증등]|훌쩍|배|%|대규모|획기|초|호황"),
+]
+# (이름, 원문에서 그 숫자 바로 앞뒤에 붙은 말, 기사에 이 가운데 하나라도 있으면 괜찮은 말, 숫자 뒤에 붙는 말인가)
+_NUMBER_LIMITS = [
+    ("최대", r"최대 ?$", r"최대|까지|최고|많게는|한도", False),
+    ("최소", r"최소 ?$", r"최소|이상|적어도|적게는", False),
+    ("평균", r"평균 ?$", r"평균", False),
+    ("월", r"(?<![가-힣\d])월 (?:최대 |평균 |약 )?$", r"월|달", False),
+    ("이하", r"^[^\d]{0,4}이하", r"이하|까지|넘지|아래|이내|안쪽|미만|보다 적", True),
+    ("이상", r"^[^\d]{0,4}이상", r"이상|넘|초과|부터|보다 많", True),
+    ("미만", r"^[^\d]{0,4}미만", r"미만|이하|안 되|못 미|아래|보다 적|보다 어", True),
+    ("초과", r"^[^\d]{0,4}초과", r"초과|넘|이상|보다 많", True),
+]
+# (이름, 원문의 조건, 기사 문단에 이 가운데 하나라도 있으면 괜찮은 말)
+_CONDITIONS = [
+    ("명절", r"명절", r"명절|설|추석"),
+    ("시범", r"시범", r"시범|시험"),
+    ("한시적", r"한시적", r"한시|동안|까지|기간|잠시"),
+    ("신청", r"신청", r"신청|요청|원하"),
+    ("상반기", r"상반기", r"상반기"),
+    ("하반기", r"하반기", r"하반기"),
+    ("검토", r"(?<!재)검토(?:하고|하기로|할|에| ?중)", r"검토|논의|의논|살펴|살피|따져|협의|고민"),
+]
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[고며]) |, |(?<=지만) |(?<=는데) ")
+
+def _word_heads(text):
+    """낱말마다 앞 두 글자 (조사·어미가 달라도 같은 낱말인지 견주기 위해)."""
+    return {w[:2] for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", text)}
+
+def _used_clauses(text, src, sentences):
+    """근거 원문을 도막으로 나누어 기사 문장이 실제로 옮긴 도막만 돌려준다.
+    (한 문장에 여러 정책이 나열된 원문에서, 쓰지 않은 정책의 조건까지 넣으라고 하지 않기 위해)"""
+    heads, numbers = _word_heads(text), _numbers_in(text)
+    out = []
+    for part in (p for n in src for p in _CLAUSE_SPLIT_RE.split(sentences[n - 1]) if len(p) > 6):
+        mine = _word_heads(part)
+        share = len(mine & heads) / max(1, len(mine))
+        if (share >= 0.34 and len(mine & heads) >= 2) or (share >= 0.25 and numbers & _numbers_in(part)):
+            out.append(part)
+    return out
+
+def _wording_problems(text, src, sentences, title, para="", short=False):
+    """원문에 없는 까닭, 원문보다 센 말, 빠진 조건. para는 그 문장이 든 기사 문단(조건은 옆 문장에 적혀 있어도 된다).
+    short=True(제목·한 줄 요약)면 짧게 줄이는 자리이므로 때·상한·신청 같은 조건은 묻지 않는다."""
+    def around(width):
+        keep = sorted({i for n in src for i in range(n - width, n + width + 1) if 1 <= i <= len(sentences)})
+        return title + " " + " ".join(sentences[i - 1] for i in keep)
+    out = []
+    why = _WHY_RE.search(text)
+    if why and not _WHY_SOURCE_RE.search(around(1)) and not (
+            why.group() == "있도록" and any("수 있" in sentences[n - 1] for n in src)):
+        out.append(f"'{why.group()}'은(는) 근거 원문에 없는 까닭·목적입니다. 그 말을 빼고 원문에 적힌 일만 쓰세요")
+    wide = around(2)
+    for word, fine in _LOADED_WORDS:
+        if word in text and not re.search(fine, wide):
+            out.append(f"원문에는 '{word}'이라는 말이 없습니다. 뜻이나 세기가 달라지지 않게 원문의 낱말을 살려 쓰세요")
+    missing = []
+    clauses = _used_clauses(text, src, sentences)
+    for name, pattern, fine in _CONDITIONS:
+        if any(re.search(pattern, c) for c in clauses) and not re.search(fine, f"{para} {text}"):
+            if name == "검토":
+                out.append("원문은 아직 검토하는 단계라고 했는데 그 단서가 빠졌습니다")
+            elif not short:
+                missing.append(name)
+    if not short:
+        for month in {x for c in clauses for x in re.findall(r"(\d+)월(?:부터|까지| 이후)", c)}:
+            if not re.search(rf"(?<!\d){month}월", f"{para} {text}"):
+                missing.append(f"{month}월")
+        base = " ".join(sentences[n - 1] for n in src)
+        for expr in _NUM_EXPR_RE.finditer(text):
+            value = _expr_value(expr.group())
+            sides = [(base[max(0, x.start() - 8):x.start()], base[x.end():x.end() + 9])
+                     for x in _NUM_EXPR_RE.finditer(base) if _expr_value(x.group()) == value]
+            if sides and value >= 2:
+                missing += [f"{name}({expr.group().strip()})" for name, pattern, fine, after in _NUMBER_LIMITS
+                            if all(re.search(pattern, side[after]) for side in sides) and not re.search(fine, text)]
+    if missing:
+        out.append(f"원문에 있는 조건이 빠져 늘 또는 누구나 그런 것처럼 읽힙니다: {', '.join(dict.fromkeys(missing))}. "
+                   "조건을 넣어 쓰거나 그 내용을 빼세요")
+    return out
+
+def _rule_problems(place, text, src, sentences, source, para=""):
     """AI에게 묻지 않고 코드로 알 수 있는 문제점 목록."""
     out = []
     numbers = find_unsupported_numbers({"title": text}, source)
@@ -1668,17 +1770,19 @@ def _rule_problems(place, text, src, sentences, source):
         out.append(f"근거 원문에는 '{crowd}'이라는 말이 없습니다. 원문에서 실제로 말한 사람·기관으로 쓰세요")
     if _UNSURE_RE.search(base) and not _UNSURE_KEPT_RE.search(text):
         out.append("원문은 아직 확인되지 않은 일이라고 했는데 그 단서가 빠졌습니다")
-    return out
+    return out + _wording_problems(text, src, sentences, source["title"], para, short=place[0] != "body")
 
 PAIR_BATCH = 4
-_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 쉬운 말로 바꾸거나 일부를 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 원문 제목과 앞뒤 문장이야. 누가·언제·무엇에 관한 이야기인지는 [문맥]에 있어도 근거로 인정해. '(제목)'이 붙은 것은 신문 제목이라 짧게 줄이거나 '우리나라'처럼 당연한 말로 바꾸어도 되고, 없는 일을 만들거나 뜻을 부풀렸을 때만 틀린 것이다. '(간추린 글)'이 붙은 것은 글 전체를 짧게 줄인 것이라, 떨어져 있던 내용을 한 문장으로 이어 쓴 것만으로는 틀린 것이 아니다. 누가 무엇을 했는지, 숫자, 확실한 정도가 바뀌었거나 원문에 없는 까닭·결과를 만들었을 때만 틀린 것이다.
+_PAIR_GUIDE = """신문 기사 문장이 근거로 삼은 원문과 같은 뜻인지 한 짝씩 엄격하게 확인해. 기사는 어린이용으로 쉽게 줄여 쓴 것이라 뜻이 같은 쉬운 말로 바꾸거나 덜 중요한 내용을 뺀 것은 괜찮아. 하지만 [원문]을 읽은 사람이 [기사]를 보고 "그런 말은 없는데?" 또는 "그건 다른 얘기인데?"라고 할 만한 곳이 하나라도 있으면 틀린 문장이야. [문맥]은 원문 제목과 앞뒤 문장이야. 누가·언제·무엇에 관한 이야기인지는 [문맥]에 있어도 근거로 인정해. [기사 앞뒤]는 기사에서 같은 문단의 앞뒤 문장이니 뜻을 알아보는 데만 쓰고, 그 문장의 잘못은 지적하지 마. '(학습지)'가 붙은 것은 문제와 정답을 이은 글이라 '~의 답은 ~이다' 같은 꼴은 따지지 않고 내용만 본다. '(제목)'이 붙은 것은 신문 제목이라 짧게 줄이거나 '우리나라'처럼 당연한 말로 바꾸어도 되고, 없는 일을 만들거나 뜻을 부풀렸을 때만 틀린 것이다. '(간추린 글)'이 붙은 것은 글 전체를 짧게 줄인 것이라, 떨어져 있던 내용을 한 문장으로 이어 쓴 것만으로는 틀린 것이 아니다. 누가 무엇을 했는지, 숫자, 확실한 정도가 바뀌었거나 원문에 없는 까닭·결과를 만들었을 때만 틀린 것이다.
 
 짝마다 이 차례로 적어.
 - parts: 기사 문장을 뜻이 되는 가장 작은 조각들로 나누고, 조각마다 원문의 어느 말이 뒷받침하는지 적는다. 뒷받침하는 말이 없으면 "없음". 원문에 없는 보기나 예('~ 같은')를 덧붙인 것도 "없음"이다. (어려운 낱말 뒤 괄호 속 풀이, '다만'·'또한' 같은 잇는 말은 조각으로 세지 않는다)
 - who: 원문에서 말하거나 한 사람·기관 → 기사에서 말하거나 한 사람·기관. (한 사람 → '과학자들'이면 다르다)
 - sure: 원문의 확실한 정도(이미 일어남 / 발표·주장 / 예상·기대 / 계획·목표 / 검증 전) → 기사의 확실한 정도.
 - scope: 꾸미는 말·숫자·까닭·결과가 원문과 같은 대상에 붙어 있는가. [원문]에 " … "가 있으면 서로 떨어져 있던 문장들이다. 기사가 그 둘을 '~해서', '~을 통해', '~을 들여'처럼 이어 썼는데 원문이 직접 이어 말하지 않았으면 다른 것이다. 범위가 넓어지거나 좋고 나쁨의 평가가 달라졌는가.
-- ok: 위에서 달라진 것이나 "없음"이 하나라도 있으면 false, 없으면 true.
+- cond: 기사가 옮긴 내용에 원문이 붙인 조건(언제·언제부터, 누구에게, 최대·이하, 신청하면, 시범으로, 명절에만 등)을 적고, 그 조건이 [기사]에 남아 있는지 적는다. 조건이 [기사]에도 [기사 앞뒤]에도 없어서 실제보다 넓게(늘, 누구나, 그만큼 다) 읽힐 때만 다른 것이다. [기사 앞뒤]에 이미 적힌 조건이나 대상은 빠진 것이 아니다. 숫자나 덧붙은 설명을 뺀 것, 기사가 아예 옮기지 않은 내용의 조건은 따지지 않는다. '(제목)', '(간추린 글)', '(학습지)'는 조건이 빠져도 된다.
+- word: 쉬운 말로 바꾼 낱말 가운데 뜻이나 세기가 달라진 것. ('부당한 광고' → '불법 광고', '단축을 지원한다' → '줄인다'는 다르다. '부당한' → '옳지 않은', '지원한다' → '돕는다'는 같다) 없으면 "없음". (이 칸의 "없음"은 괜찮다는 뜻이다)
+- ok: who·sure·scope·cond·word에서 달라진 것이 있거나 parts에 "없음"이 하나라도 있으면 false, 없으면 true.
 - problem: false면 무엇이 다른지와 원문의 바른 내용을 한 문장으로. true면 빈 문자열.
 """
 
@@ -1691,7 +1795,7 @@ def _pair_source(src, sentences, title):
     return base, f"제목: {title} / " + " ".join(sentences[i - 1] for i in near if 1 <= i <= len(sentences) and i not in src)
 
 def _check_pairs(pairs, passes=1):
-    """[(원문, 문맥, 문장)]을 몇 개씩 묶어 뜻이 같은지 묻는다. {순번(0부터): 틀린 점}을 돌려준다.
+    """[(원문, 문맥, 문장, 기사에서 앞뒤 문장)]을 몇 개씩 묶어 뜻이 같은지 묻는다. {순번(0부터): 틀린 점}을 돌려준다.
     passes=2면 묶음을 바꿔 한 번 더 묻고 지적을 합친다 (2026-12-31 시험: 맞는 문장을 잘못 지적한 일은 없었고,
     틀린 문장은 한 번에 3분의 2쯤 찾았다)."""
     if passes > 1:
@@ -1700,10 +1804,10 @@ def _check_pairs(pairs, passes=1):
     def ask(start):
         batch = pairs[start:start + PAIR_BATCH]
         prompt = _PAIR_GUIDE + "\n" + "\n\n".join(
-            f"<{i}>\n[원문] {src}\n" + (f"[문맥] {near}\n" if near else "") + f"[기사] {text}"
-            for i, (src, near, text) in enumerate(batch, 1)) + (
+            f"<{i}>\n[원문] {src}\n" + (f"[문맥] {near}\n" if near else "") + f"[기사] {text}" + (f"\n[기사 앞뒤] {beside}" if beside else "")
+            for i, (src, near, text, beside) in enumerate(batch, 1)) + (
             "\n\n[출력 JSON 형식] (이 JSON만 출력. 모든 짝을 번호 순서대로)\n"
-            '{"checks": [{"no": 1, "parts": [{"part": "", "support": ""}], "who": "", "sure": "", "scope": "", "ok": true, "problem": ""}]}')
+            '{"checks": [{"no": 1, "parts": [{"part": "", "support": ""}], "who": "", "sure": "", "scope": "", "cond": "", "word": "", "ok": true, "problem": ""}]}')
         got = _ask_checks(prompt, "pairs", len(batch))
         return {start + n - 1: _ws_text(c.get("problem")) or "원문과 뜻이 다릅니다" for n, c in got.items() if c.get("ok") is not True}
     out = {}
@@ -1724,14 +1828,20 @@ def _ask_checks(prompt, role, count):
             return {n: got[n] for n in range(1, count + 1)}
     raise ValueError(f"사실 대조 응답에 빠진 문장이 있음 ({role})")
 
-def _check_whole(lines, source):
-    """상위 모델이 기사 전체를 원문 전체와 견준다. {문장 번호: 틀린 점}을 돌려준다."""
+def _check_whole(lines, source, notes=()):
+    """상위 모델이 기사 전체를 원문 전체와 견준다. {문장 번호: 틀린 점}을 돌려준다.
+    notes는 같은 원문으로 쓴 다른 학년 기사에서 나온 잘못. 같은 잘못이 있는지 꼭 보게 한다."""
+    warned = ("\n[다른 학년 기사에서 나온 잘못]\n같은 원문으로 쓴 다른 기사에서 아래 잘못을 찾아 고쳤다. [어린이 기사]에도 같은 잘못이 있는지 "
+              "문장마다 꼭 확인해. 아래 글은 다른 기사에 대한 것이니, 같은 잘못이 없는 문장을 지적하지는 마.\n"
+              + "\n".join(f"- {x}" for x in notes) + "\n") if notes else ""
     prompt = f"""너는 어린이 신문의 사실 확인 담당자야. [원문]을 어린이용으로 다시 쓴 [어린이 기사]의 문장을 하나씩 원문과 대조해, 사실이 달라진 문장을 찾아내.
 쉬운 말로 바꾸거나, 줄이거나, 덜 중요한 내용을 뺀 것은 괜찮아. 말투나 표현이 마음에 들지 않는다는 까닭으로 지적하지 마. 하지만 아래에 해당하면 틀린 문장이야.
 - 서로 다른 일을 한데 묶어, 한쪽에만 맞는 말을 양쪽에 다 맞는 것처럼 썼다 (누가 무엇을 했는지, 무엇이 무엇의 결과인지, 숫자가 무엇의 숫자인지 하나씩 확인)
 - 발표·주장·전망·계획·'아직 검증이 필요하다'는 단서를 빼고 이미 확인되거나 이루어진 사실처럼 썼다
 - 한 사람의 의견을 여러 사람의 의견처럼 썼다. 또는 다른 사람의 말로 바꿨다
-- 원문에 없는 까닭·결과·평가·배경을 덧붙였다. 나쁜 일을 좋은 성과처럼 쓰는 등 평가가 달라졌다
+- 원문에 없는 까닭·결과·평가·배경을 덧붙였다 ('~하도록', '~을 위해'의 까닭이 원문에 있는지 확인). 나쁜 일을 좋은 성과처럼 쓰는 등 평가가 달라졌다
+- 바꾼 낱말의 뜻이나 세기가 다르다 ('부당 광고' → '불법 광고', '단축을 지원' → '줄인다')
+- 원문이 붙인 조건(언제부터, 누구에게, 최대, 신청하면, 시범으로)이 그 문장에도 앞뒤 문장에도 없어 실제보다 넓게(늘, 누구나) 읽힌다 (제목과 한 줄 요약은 괜찮다. 숫자나 덧붙은 설명을 뺀 것은 지적하지 않는다)
 - 숫자·날짜·이름·기관·범위가 원문과 다르다
 - (낱말 풀이) 뜻이 틀렸거나 이 기사에서 쓰인 뜻이 아니다. 원문에 없어도 뜻이 맞으면 괜찮다
 - (생각해 볼 질문) 기사와 다른 내용을 사실인 것처럼 깔고 묻는다
@@ -1743,13 +1853,13 @@ def _check_whole(lines, source):
 
 [어린이 기사]
 {_numbered(lines)}
-
+{warned}
 [출력 JSON 형식] (이 JSON만 출력. 모든 문장을 번호 순서대로 하나도 빠짐없이 넣을 것)
 {{"checks": [{{"no": 1, "quote": "근거가 되는 원문 구절을 글자 그대로. 근거가 없으면 빈 문자열", "ok": true, "problem": "틀린 점과 원문의 바른 내용. 맞으면 빈 문자열"}}]}}"""
     got = _ask_checks(prompt, "check", len(lines))
     return {n: _ws_text(c.get("problem")) or "원문과 다릅니다" for n, c in got.items() if c.get("ok") is not True}
 
-def find_fact_problems(data, source, unchanged=(), whole=True):
+def find_fact_problems(data, source, unchanged=(), whole=True, notes=()):
     """(대조한 문장 목록, {문장 번호: [틀린 점]}). 규칙·짝 대조·전체 대조의 지적을 합친다.
     unchanged(앞에서 통과한 글)는 짝 대조를 되풀이하지 않는다.
     대조할 모델이 모두 막히면 QuotaExceededError가 그대로 나가 기사를 싣지 않는다."""
@@ -1759,11 +1869,13 @@ def find_fact_problems(data, source, unchanged=(), whole=True):
     for n, (place, text, src) in enumerate(lines, 1):
         if place[0] not in _FACT_PLACES:
             continue
-        found = _rule_problems(place, text, src, sentences, source)
+        para = data["body"][place[1]]["p"] if place[0] == "body" else ""
+        found = _rule_problems(place, text, src, sentences, source, para)
         if found:
             problems[n] = found
         elif text not in unchanged:
-            pairs.append((*_pair_source(src, sentences, source["title"]), ("(제목) " if place[0] == "title" else "") + text))
+            beside = " ".join(u["text"] for j, u in enumerate(data["_units"]["body"][place[1]]) if 0 < abs(j - place[2]) <= 2) if place[0] == "body" else ""
+            pairs.append((*_pair_source(src, sentences, source["title"]), ("(제목) " if place[0] == "title" else "") + text, beside))
             numbers.append(n)
     body = [(n, text) for n, (place, text, _src) in enumerate(lines, 1) if place[0] == "body"]
     for i, (n, text) in enumerate(body):
@@ -1771,7 +1883,7 @@ def find_fact_problems(data, source, unchanged=(), whole=True):
             problems.setdefault(n, []).append("앞 문장과 같은 내용입니다. 원문의 다른 내용으로 바꾸거나 빼세요")
     with ThreadPoolExecutor(max_workers=2) as pool:
         by_pair = pool.submit(_check_pairs, pairs, 2)
-        by_whole = pool.submit(_check_whole, lines, source) if whole else None
+        by_whole = pool.submit(_check_whole, lines, source, notes) if whole else None
         for i, text in by_pair.result().items():
             problems.setdefault(numbers[i], []).append(text)
         for n, text in (by_whole.result() if by_whole else {}).items():
@@ -1784,7 +1896,7 @@ def _fix_facts(lines, problems, source, spec):
     rules = "\n".join(f"- {r}" for r in spec["level_rules"])
     prompt = f"""너는 어린이 신문의 교열 기자야. 사실 확인에서 지적된 문장만 [원문]에 맞게 고쳐 줘.
 - 원문의 한두 문장을 골라 쉬운 말로 옮겨 적는다고 생각하고 고친다. 그 원문 번호를 src에 적는다. 원문에 없는 보기나 예를 덧붙이지 않는다.
-- 원문의 단서(발표·주장·예상·검증 전·계획)와 말한 사람을 살려 쓴다. 원문에 없는 까닭·결과·평가를 넣지 않는다.
+- 원문의 단서(발표·주장·예상·검증 전·계획)와 말한 사람, 조건(언제부터·누구에게·최대·신청·시범)을 살려 쓴다. 원문에 없는 까닭·결과·평가를 넣지 않는다. 쉬운 말로 바꿀 때 뜻이나 세기를 바꾸지 않는다.
 - 앞뒤 문장과 자연스럽게 이어지고, 다른 문장에 이미 있는 말을 되풀이하지 않게 한다. 신문 문체(~다.)로 쓴다. 낱말 풀이는 뜻만 쓰고, 생각해 볼 질문은 질문으로 쓴다.
 - 원문으로 뒷받침할 수 없거나 다른 문장과 겹치면 text를 빈 문자열로 두어 뺀다 (제목과 한 줄 요약은 뺄 수 없다).
 {rules}
@@ -1842,10 +1954,48 @@ def _clean_vocabularies(data):
             out.append({"word": word, "meaning": meaning})
     return out
 
+def _drop_unconfirmed(data, lines, problems, source, passed):
+    """고쳐도 통과하지 못한 문장을 뺀다. 제목·한 줄 요약은 뺄 수 없으므로 한 번 더 물어 또 지적되면 None(싣지 않는다)."""
+    if any(lines[n - 1][0][0] in ("title", "lede") for n in problems):
+        head = {**data, "_units": {**data["_units"], "body": []}, "vocabularies": [], "think": "", "visual": None}
+        again = find_fact_problems(head, source, passed, whole=False)[1]
+        if again:
+            print(f"  ❌ 제목이나 한 줄 요약이 원문과 맞지 않아 싣지 않습니다: {list(again.values())[0][0][:140]}")
+            return None
+        problems = {n: v for n, v in problems.items() if lines[n - 1][0][0] not in ("title", "lede")}
+    if problems:
+        print(f"  ✂️ 확인되지 않은 {len(problems)}곳을 뺍니다: " + " / ".join(lines[n - 1][1][:40] for n in sorted(problems)))
+        data = _apply_fixes(data, lines, {n: {"text": "", "src": []} for n in problems})
+    return data
+
+def _publishable(data, source, spec):
+    """틀린 문장을 빼고 난 기사가 실을 만한지."""
+    if not _meets_minimum_floor(data, spec["count"], spec["check"]):
+        print("  ❌ 틀린 문장을 빼고 나니 기사가 너무 짧거나 문단이 비어 싣지 않습니다.")
+        return False
+    if _is_off_topic(source["title"], " ".join([data["title"], data["lede"]] + [b["p"] for b in data["body"]])):
+        print("  ❌ 고친 기사가 원문 제목과 멀어져 싣지 않습니다.")
+        return False
+    return True
+
+def _log_problems(lines, problems, title, label):
+    print("\n".join([f"  🔎 원문과 다른 곳 {len(problems)}/{len(lines)} ({label}): {title[:30]}"]
+                    + [f"     {lines[n - 1][1][:60]} → {problems[n][0][:140]}" for n in sorted(problems)]))
+
+def _notes_from(lines, problems):
+    """다른 학년 기사에도 알려 줄 잘못 (제목·요약·본문에서 나온 것만. 글의 짜임만 지적한 것은 뺀다)."""
+    out = []
+    for n in sorted(problems):
+        facts = [x for x in problems[n] if not re.match(r"앞 문장과 같은|근거로 삼은 원문|한 문장에 너무|원문에 없는 외국 글자", x)]
+        if facts and lines[n - 1][0][0] in _FACT_PLACES:
+            out.append(f"'{lines[n - 1][1][:90]}' → {facts[0][:200]}")
+    return out
+
 def verify_facts(data, source, spec):
-    """원문과 대조해 틀린 문장을 고친 기사를 돌려준다. 믿고 실을 수 없으면 None."""
+    """원문과 대조해 틀린 문장을 고친 기사를 돌려준다. 믿고 실을 수 없으면 None.
+    아직 마지막 대조(final_check)가 남았으므로 _units(문장별 근거)·_passed(통과한 문장)·_notes(찾은 잘못)를 달고 나간다."""
     data = {**data, "think": _ws_text(data.get("think"))}
-    passed = set()  # 앞에서 통과한 문장
+    passed, notes = set(), []
     for round_no in range(FACT_FIX_ROUNDS + 1):
         data["vocabularies"] = _clean_vocabularies(data)
         lines, problems = find_fact_problems(data, source, passed, whole=round_no < FACT_FIX_ROUNDS)
@@ -1853,39 +2003,77 @@ def verify_facts(data, source, spec):
         if not problems:
             print(f"  ✅ 사실 대조 통과 ({round_no + 1}번째 대조, {len(lines)}곳): {data['title'][:30]}")
             break
-        print("\n".join([f"  🔎 원문과 다른 곳 {len(problems)}/{len(lines)} ({round_no + 1}번째 대조): {data['title'][:30]}"]
-                        + [f"     {lines[n - 1][1][:60]} → {problems[n][0][:140]}" for n in sorted(problems)]))
+        _log_problems(lines, problems, data["title"], f"{round_no + 1}번째 대조")
+        notes += _notes_from(lines, problems)
         if round_no < FACT_FIX_ROUNDS:
             data = _apply_fixes(data, lines, _fix_facts(lines, problems, source, spec))
-            continue
-        # 고쳐도 통과하지 못한 문장은 뺀다. 제목·한 줄 요약은 뺄 수 없으므로 한 번 더 물어 또 지적되면 기사를 싣지 않는다
-        head = {**data, "_units": {**data["_units"], "body": []}, "vocabularies": [], "think": "", "visual": None}
-        if any(lines[n - 1][0][0] in ("title", "lede") for n in problems):
-            again = find_fact_problems(head, source, passed, whole=False)[1]
-            if again:
-                print(f"  ❌ 제목이나 한 줄 요약이 원문과 맞지 않아 싣지 않습니다: {list(again.values())[0][0][:140]}")
+        else:
+            data = _drop_unconfirmed(data, lines, problems, source, passed)
+            if data is None:
                 return None
-            problems = {n: v for n, v in problems.items() if lines[n - 1][0][0] not in ("title", "lede")}
-        print(f"  ✂️ 확인되지 않은 {len(problems)}곳을 뺍니다.")
-        data = _apply_fixes(data, lines, {n: {"text": "", "src": []} for n in problems})
-    data["vocabularies"] = _clean_vocabularies(data)[:3]
-    data.pop("_units")
-    if not _meets_minimum_floor(data, spec["count"], spec["check"]):
-        print("  ❌ 틀린 문장을 빼고 나니 기사가 너무 짧거나 문단이 비어 싣지 않습니다.")
-        return None
-    if _is_off_topic(source["title"], " ".join([data["title"], data["lede"]] + [b["p"] for b in data["body"]])):
-        print("  ❌ 고친 기사가 원문 제목과 멀어져 싣지 않습니다.")
-        return None
-    return data
+    data["_passed"], data["_notes"] = passed, notes
+    return data if _publishable(data, source, spec) else None
 
-def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value, standards):
+FINAL_ROUNDS = 2
+
+def final_check(data, source, spec, notes):
+    """발행 직전 대조 (2027-01-01). 실을 글 그대로를 상위 모델이 한 번 더 원문과 견주고,
+    같은 원문으로 쓴 다른 학년 기사에서 나온 잘못(notes)이 여기에도 있는지 본다.
+    까닭: 1-1에 3~4학년판에서 찾아 고친 '부당 광고'의 잘못이 5~6학년판에는 그대로 실렸다.
+    지적되면 고쳐서 다시 보고, 그래도 남으면 그 문장을 뺀다. 실을 수 없으면 None."""
+    passed, problems, lines, checked = data["_passed"], {}, [], data
+    for round_no in range(FINAL_ROUNDS):
+        try:
+            lines, problems = find_fact_problems(data, source, passed, whole=True, notes=notes)
+            checked = data  # lines·problems가 가리키는 글
+            if not problems:
+                print(f"  ✅ 마지막 대조 통과 ({round_no + 1}번째, 다른 학년 지적 {len(notes)}개 확인): {data['title'][:30]}")
+                break
+            passed |= {text for n, (_place, text, _src) in enumerate(lines, 1) if n not in problems}
+            _log_problems(lines, problems, data["title"], f"마지막 대조 {round_no + 1}번째")
+            if round_no + 1 < FINAL_ROUNDS:
+                data = {**_apply_fixes(data, lines, _fix_facts(lines, problems, source, spec))}
+                data["vocabularies"] = _clean_vocabularies(data)
+            else:
+                data = _drop_unconfirmed(data, lines, problems, source, passed)
+        except (QuotaExceededError, ValueError) as e:
+            # 첫 대조를 마치지 못했으면 앞 단계까지 통과한 글이므로 그대로 싣는다. 지적이 나온 뒤라면 고친 글을 확인하지 못한 것이므로
+            # 지적된 문장만 빼고 싣고, 뺄 수 없는 제목·한 줄 요약이 지적됐으면 싣지 않는다
+            print(f"  ℹ️ 마지막 대조를 마치지 못했습니다 ({type(e).__name__}: {str(e)[:100]}): {checked['title'][:30]}")
+            if any(lines[n - 1][0][0] in ("title", "lede") for n in problems):
+                raise QuotaExceededError("마지막 대조에서 지적된 제목·한 줄 요약을 다시 확인하지 못했습니다") from e
+            data = _apply_fixes(checked, lines, {n: {"text": "", "src": []} for n in problems})
+            break
+    if data is None:
+        return None
+    data["vocabularies"] = _clean_vocabularies(data)[:3]
+    if not _publishable(data, source, spec):
+        return None
+    return {k: v for k, v in data.items() if k not in ("_units", "_passed", "_notes")}
+
+def rewrite_article_for_kids(article_data, theme_name, grade_text, grade_value):
     """기사 하나를 학년 수준에 맞게 다시 쓰고 원문과 대조한다. 실을 수 없으면 None
-    (그러면 run_pipeline이 예비 기사로 대신한다)."""
+    (그러면 run_pipeline이 예비 기사로 대신한다). 발행하려면 finish_article을 거쳐야 한다."""
     draft = _draft_article(article_data, theme_name, grade_text, grade_value)
-    article = draft and verify_facts(draft, article_data, GRADE_SPECS[grade_value])
+    return (draft and verify_facts(draft, article_data, GRADE_SPECS[grade_value])) or None
+
+def finish_article(article, article_data, theme_name, notes, standards):
+    """마지막 대조를 하고 성취기준을 붙여 발행할 기사를 돌려준다. 실을 수 없으면 None."""
+    article = final_check(article, article_data, GRADE_SPECS[article["grade"]], notes)
     if article:
+        _source_texts[article["source"]["url"]] = article_data["content"]
         article["standards"] = match_standards(article, standards, theme_name)
     return article or None
+
+_source_texts = {}  # 원문 주소 → 원문 본문 (학습지를 원문과도 대조할 때 쓴다)
+
+def _source_text_of(article):
+    """기사의 원문 본문. 이번 실행에서 쓴 기사가 아니면 다시 받아 온다(HTTP라 무료). 못 받으면 빈 문자열."""
+    src = article.get("source") or {}
+    url = src.get("url") or ""
+    if url not in _source_texts:
+        _source_texts[url] = fetch_original_page(url, title=src.get("title", ""))[0] if url.startswith("http") else ""
+    return _source_texts[url]
 
 # ==========================================
 # 4-1. 문해력 학습지 (기사마다 문제 한 장)
@@ -1908,7 +2096,7 @@ WORKSHEET_SPECS = {
     "5-6": {
         "words": 5, "ox": 4, "choice": 2, "blanks": 4,
         "level": "5~6학년 수준으로 쓴다. 문제 문장은 60자, 보기는 35자를 넘기지 않는다.",
-        "choice_kinds": "첫 문제는 글의 중심 내용을 묻고, 나머지는 까닭이나 결과를 묻는 문제",
+        "choice_kinds": "첫 문제는 글의 중심 내용을 묻고, 나머지는 기사에 적힌 까닭·결과·방법을 묻는 문제",
     },
 }
 _BLANK_RE = re.compile(r"\[\[(.+?)\]\]")
@@ -1950,6 +2138,7 @@ def _worksheet_prompt(article, paragraphs, spec, grade_text):
     - 정답은 하나로 분명해야 한다. 읽는 사람에 따라 답이 갈리는 문제는 금지.
     - ox·choice·short는 서로 다른 사실을 묻는다. 한 문제의 문장이나 보기가 다른 문제의 답을 알려 주면 안 된다.
     - 기사에 있는 단서('발표했다', '검증이 필요하다', '계획이다', 누구의 말인지)를 문제·답·풀이에서도 빼지 않는다. 줄여 쓰다가 가리키는 대상이나 뜻이 달라지면 안 된다.
+    - 까닭을 묻는 문제는 기사에 '~때문에, ~위해, ~도록'처럼 까닭이 적혀 있을 때만 낸다. 적혀 있지 않은 까닭을 짐작해 답으로 삼지 않는다.
     - {spec['level']}
     - evidence에는 정답의 근거가 되는 본문 문장을 처음부터 끝까지 한 글자도 바꾸지 말고 그대로 옮긴다. (제목·한 줄 요약에서 옮기지 말 것)
 
@@ -2027,12 +2216,28 @@ def _clean_why(text):
     """풀이에서 AI가 자주 틀리는 '기사 2문장에서' 같은 자리 표시를 뺀다 (문단 번호는 화면이 따로 붙인다)."""
     return re.sub(r"(?:기사(?:의)?\s*)?(?:\d+|첫|두|세|네)\s*(?:번째\s*)?(?:문장|문단)(에서는|에서|에는|에|의|은|는)", r"기사\1", text)
 
+_ASKS_WHY_RE = re.compile(r"까닭|이유|왜|때문|목적")
+
+def _why_is_written(evidence, source_text, title):
+    """까닭을 묻는 문제의 근거 문장에 까닭이 적혀 있는지, 그 까닭이 원문에도 있는지 (원문을 못 받았으면 기사만 본다).
+    2027-01-01: 원문에 없는 '도움을 받을 수 있도록'이 기사에 실리고, 그것이 객관식 정답이 되었다."""
+    if not (_WHY_SOURCE_RE.search(evidence) or re.search(r"[아어해여라]서(?=[\s,])", evidence)):
+        return False
+    sentences = split_source(source_text)
+    if not sentences or not _WHY_RE.search(evidence):
+        return True
+    nearest = max(range(len(sentences)), key=lambda i: _overlap(evidence, [sentences[i]])) + 1
+    return not any("까닭·목적" in x for x in _wording_problems(evidence, [nearest], sentences, title))
+
 def _clean_worksheet(data, article, paragraphs, spec):
     """규칙에 맞는 문항만 남긴다. (남은 문항, 문제점 목록)을 돌려준다. 못 쓰는 summary·short는 None."""
     body_text = " ".join(paragraphs)
     article_text = " ".join([str(article["title"]), str(article["lede"]), body_text])
     numbers = _numbers_in(article_text)
     problems = []
+    source_text, source_title = _source_text_of(article), (article.get("source") or {}).get("title", "")
+    why_ok = lambda question, evidence: not _ASKS_WHY_RE.search(question) or _why_is_written(
+        _ws_text(evidence), source_text, source_title)
 
     summary, summary_problems = _fit_summary(_ws_text(data.get("summary")), article_text, spec)
     problems += summary_problems
@@ -2063,6 +2268,7 @@ def _clean_worksheet(data, article, paragraphs, spec):
         if (question and (para or _MAIN_IDEA_RE.search(question)) and len(options) == 4 and all(options)
                 and len({_loose(o) for o in options}) == 4 and _numbers_in(answer) <= numbers
                 and not any(_EXTREME_RE.search(w) for w in wrong[:3])
+                and (_MAIN_IDEA_RE.search(question) or why_ok(question, q.get("evidence")))
                 and not re.search(r"않은|않는|아닌|없는|틀린|잘못", question)):
             random.shuffle(options)
             choice.append({"question": question, "options": options, "answer": options.index(answer) + 1,
@@ -2079,6 +2285,9 @@ def _clean_worksheet(data, article, paragraphs, spec):
         short = None
     elif not _numbers_in(short["sample"]) <= numbers:
         problems.append("short의 모범 답안에 기사에 없는 숫자가 있습니다")
+        short = None
+    elif not why_ok(short["question"], data["short"].get("evidence")):
+        problems.append("short가 기사나 원문에 적혀 있지 않은 까닭을 묻습니다. 방법이나 과정을 묻거나, 까닭이 적힌 문장을 근거로 삼으세요")
         short = None
 
     return {"words": words, "ox": ox, "choice": choice, "summary": None if summary_problems else summary,
@@ -2205,7 +2414,7 @@ def _check_worksheet_pairs(sheet, article, paragraphs):
     items += [("choice", q, base(q["para"]), f"'{q['question']}'의 답은 '{q['options'][q['answer'] - 1]}'이다. {q['why']}") for q in sheet["choice"]]
     items.append(("short", None, base(sheet["short"]["para"]), f"'{sheet['short']['question']}'의 답: {sheet['short']['sample']}"))
     items.append(("summary", None, whole, "(간추린 글) " + _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"])))
-    found = _check_pairs([(src, f"제목: {article['title']}", text) for _key, _q, src, text in items])
+    found = _check_pairs([(src, f"제목: {article['title']}", ("" if key == "summary" else "(학습지) ") + text, "") for key, _q, src, text in items])
     problems = []
     for n, text in found.items():
         key, q, _src, statement = items[n]
@@ -2219,7 +2428,9 @@ def _check_worksheet_pairs(sheet, article, paragraphs):
 
 def _review_worksheet(sheet, article, paragraphs):
     """문제·정답·풀이·간추린 글·모범 답안·뜻풀이를 기사와 대조해 틀린 것을 sheet에서 뺀다. 문제점 목록을 돌려준다.
-    정답이 드러나는 내용이라 _solve_worksheet와 한 번에 묻지 않는다."""
+    정답이 드러나는 내용이라 _solve_worksheet와 한 번에 묻지 않는다.
+    기사가 원문과 다르면 틀린 내용이 정답이 되므로 원문도 함께 보고 견준다 (2027-01-01)."""
+    source_text = _source_text_of(article)
     ox = "\n".join(f"{i}. [{q['answer']}] {q['question']}" + (f" → 바른 문장: {q['fix']}" if q["fix"] else "")
                    for i, q in enumerate(sheet["ox"], 1))
     choice = "\n".join(
@@ -2232,7 +2443,10 @@ def _review_worksheet(sheet, article, paragraphs):
         "- 정답·바른 문장·풀이가 기사 내용과 다르다. 숫자나 말한 사람, 까닭을 엉뚱한 것에 붙였다. "
         "'발표했다·계획이다·검증이 필요하다' 같은 단서가 빠져 이미 확정된 사실처럼 되었다.\n"
         "- 줄여 쓰면서 가리키는 대상이나 뜻이 달라졌다 (예: '인공지능 과학자를 만든다' → '과학자를 만든다').\n"
-        "- 객관식 오답이 기사로 보아 맞을 수도 있다. 또는 기사를 읽지 않아도 지울 수 있을 만큼 터무니없다.\n\n"
+        "- 객관식 오답이 기사로 보아 맞을 수도 있다. 또는 기사를 읽지 않아도 지울 수 있을 만큼 터무니없다.\n"
+        + ("- 정답이나 모범 답안이 [원문]에 없는 까닭이다. 또는 정답 낱말의 뜻이 원문과 다르다 (원문은 '부당 광고'인데 정답은 '불법 광고').\n"
+           "[원문]은 이 한 가지를 확인하는 데만 쓴다. 학생은 기사만 읽으므로, 기사와 같은 내용이면 원문의 자세한 조건·숫자·말끝이 빠졌다고 지적하지 마.\n\n"
+           f"[원문]\n{source_text}\n\n" if source_text else "\n") +
         f"[기사]\n제목: {article['title']}\n" + "\n".join(paragraphs) +
         f"\n\n[OX]\n{ox}\n\n[객관식]\n{choice}" +
         "\n\n[간추린 글]\n" + _BLANK_RE.sub(lambda m: m.group(1), sheet["summary"]) +
@@ -2472,22 +2686,34 @@ def run_pipeline(today_str, articles):
         print(f"\n▶️ [{kind} {i+1}/{len(ranked)}] 원문: {raw_art['title'][:30]}...")
         grades = [g for g in GRADES if g["value"] in missing and not _already_used(raw_art, articles, g["value"])]
         quota_error = None
-        with ThreadPoolExecutor(max_workers=2) as pool:  # 두 학년 기사를 함께 만든다
-            jobs = [(g, pool.submit(rewrite_article_for_kids, raw_art, theme_name, g["text"], g["value"], standards))
-                    for g in grades]
-            for grade, job in jobs:
-                try:
-                    article = job.result()
-                except QuotaExceededError as e:
-                    quota_error = e
-                    continue
-                except Exception as e:
-                    # 예상 못 한 응답 하나 때문에 이미 완성한 기사까지 잃지 않도록 예비 기사로 넘어간다
-                    print(f"  ⚠️ 기사 처리 중 오류로 건너뜁니다 ({grade['text']}): {type(e).__name__}: {str(e)[:150]}")
-                    continue
-                if article:
-                    articles.append(article)
-                print(f"  {'📰 완성' if article else '↪️ 예비 기사로 넘김'} ({grade['text']})")
+
+        def run_all(jobs):
+            """[(학년, 함수)]를 함께 돌려 {학년 값: 결과}를 돌려준다. 한 학년의 오류가 다른 학년 기사를 없애지 않게 한다."""
+            nonlocal quota_error
+            out = {}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for grade, job in [(g, pool.submit(fn)) for g, fn in jobs]:
+                    try:
+                        out[grade["value"]] = job.result()
+                    except QuotaExceededError as e:
+                        quota_error = e
+                    except Exception as e:
+                        # 예상 못 한 응답 하나 때문에 이미 완성한 기사까지 잃지 않도록 예비 기사로 넘어간다
+                        print(f"  ⚠️ 기사 처리 중 오류로 건너뜁니다 ({grade['text']}): {type(e).__name__}: {str(e)[:150]}")
+            return out
+
+        # 1) 두 학년 기사를 함께 쓰고 대조한다  2) 서로에게서 나온 잘못을 나누어 마지막 대조를 한다
+        drafts = run_all([(g, lambda g=g: rewrite_article_for_kids(raw_art, theme_name, g["text"], g["value"])) for g in grades])
+        found = {value: (d or {}).get("_notes") or [] for value, d in drafts.items()}
+        done = run_all([(g, lambda g=g: finish_article(
+            drafts[g["value"]], raw_art, theme_name,
+            [x for value, notes in found.items() if value != g["value"] for x in notes][:12], standards))
+            for g in grades if drafts.get(g["value"])])
+        for grade in grades:
+            article = done.get(grade["value"])
+            if article:
+                articles.append(article)
+            print(f"  {'📰 완성' if article else '↪️ 예비 기사로 넘김'} ({grade['text']})")
         if quota_error:
             raise quota_error
 
