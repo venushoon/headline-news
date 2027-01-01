@@ -2022,7 +2022,10 @@ def final_check(data, source, spec, notes):
     까닭: 1-1에 3~4학년판에서 찾아 고친 '부당 광고'의 잘못이 5~6학년판에는 그대로 실렸다.
     지적되면 고쳐서 다시 보고, 그래도 남으면 그 문장을 뺀다. 실을 수 없으면 None."""
     passed, problems, lines, checked = data["_passed"], {}, [], data
-    for round_no in range(FINAL_ROUNDS):
+    # 이 대조는 없어도 되지만 다음 주제의 대조(verify_facts)는 상위 모델이 없으면 기사를 싣지 못한다.
+    # 쓸 수 있는 상위 모델이 하나뿐이면 그쪽에 남겨 둔다
+    spare = [n for n in _usable_models("check") if _busy_until.get(n, 0) <= time.time()]
+    for round_no in range(FINAL_ROUNDS if len(spare) > 1 else 0):
         try:
             lines, problems = find_fact_problems(data, source, passed, whole=True, notes=notes)
             checked = data  # lines·problems가 가리키는 글
@@ -2044,6 +2047,8 @@ def final_check(data, source, spec, notes):
                 raise QuotaExceededError("마지막 대조에서 지적된 제목·한 줄 요약을 다시 확인하지 못했습니다") from e
             data = _apply_fixes(checked, lines, {n: {"text": "", "src": []} for n in problems})
             break
+    if len(spare) <= 1:
+        print(f"  ⏭️ 마지막 대조 건너뜀 (쓸 수 있는 상위 모델 {len(spare)}개, 앞 단계 대조는 통과한 글): {data['title'][:30]}")
     if data is None:
         return None
     data["vocabularies"] = _clean_vocabularies(data)[:3]
